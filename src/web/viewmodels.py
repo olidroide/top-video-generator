@@ -6,11 +6,12 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import TYPE_CHECKING, Any
 
-from src.domain.models import IntegrationCheckResult, IntegrationCheckStatus, Platform
+from src.domain.models import IntegrationCheckResult, IntegrationCheckStatus, Platform, SystemHealthSnapshot
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
+    from src.application.get_admin_publishers_use_case import AdminPublishersStatusResult
     from src.application.get_admin_task_status_use_case import TaskStatusResult
     from src.application.get_setup_page_use_case import GetSetupPageResult
     from src.config.settings import AppSettings
@@ -314,12 +315,19 @@ class AdminHealthViewModel:
     checks: tuple[HealthCheckItemViewModel, ...]
 
 
-def build_admin_health_view_model(health: dict[str, Any]) -> AdminHealthViewModel:
+def build_admin_health_view_model(health: SystemHealthSnapshot | dict[str, Any]) -> AdminHealthViewModel:
     """Build the health section view model from raw health-check data."""
-    raw_checks: dict[str, dict[str, str]] = health.get("checks", {})  # type: ignore[assignment]
+    if isinstance(health, SystemHealthSnapshot):
+        overall = health.status
+        version = health.version
+        raw_checks = {name: {"status": item.status, "message": item.message} for name, item in health.checks.items()}
+    else:
+        overall = str(health.get("status", "unhealthy"))
+        version = str(health.get("version", "—"))
+        raw_checks = health.get("checks", {})  # type: ignore[assignment]
     return AdminHealthViewModel(
-        overall=str(health.get("status", "unhealthy")),
-        version=str(health.get("version", "—")),
+        overall=overall,
+        version=version,
         checks=tuple(
             HealthCheckItemViewModel(
                 name=name,
@@ -762,48 +770,24 @@ class AdminDataConnectorsViewModel:
 
 def build_admin_publishers_view_model(
     *,
-    state_reader: Any,
-    release_store: Any,
-    settings: Any,
+    publisher_statuses: AdminPublishersStatusResult,
     check_results: Mapping[str, IntegrationCheckResult] | None = None,
 ) -> AdminPublishersViewModel:
-    """Build publishers section from DB state + release store + settings."""
+    """Build publishers section from application publisher status data."""
     from datetime import UTC, datetime
 
     now = datetime.now(UTC)
     publishers: list[PublisherViewModel] = []
     checks = dict(check_results or {})
 
-    platform_configs = [
-        {
-            "slug": "youtube",
-            "name": "YouTube",
-            "icon_class": "fab fa-youtube",
-            "configured": bool(settings.yt_client_secret_file),
-        },
-        {
-            "slug": "tiktok",
-            "name": "TikTok",
-            "icon_class": "fab fa-tiktok",
-            "configured": bool(settings.tiktok_cookies_file or settings.tiktok_user_openid),
-        },
-        {
-            "slug": "instagram",
-            "name": "Instagram",
-            "icon_class": "fab fa-instagram",
-            "configured": bool(settings.instagram_client_username and settings.instagram_client_password),
-        },
-    ]
-
-    for cfg in platform_configs:
-        slug = cfg["slug"]
-        enabled = state_reader.is_enabled(slug)
-        oauth_configured = cfg["configured"]
+    for status in publisher_statuses.publishers:
+        slug = status.slug
+        enabled = status.enabled
+        oauth_configured = status.oauth_configured
         check_result = checks.get(slug)
 
-        latest_release = release_store.get_latest_release(platform=slug.upper(), release_kind="DAILY_VERTICAL")
-        if latest_release and latest_release.published_at is not None:
-            ts = latest_release.published_at
+        ts = status.latest_publish_timestamp
+        if ts is not None:
             hours = (now.timestamp() - ts) / _SECONDS_PER_HOUR
             if hours < _HOURS_PER_DAY:
                 last_label = build_time_label(ts)
@@ -824,8 +808,8 @@ def build_admin_publishers_view_model(
         publishers.append(
             PublisherViewModel(
                 slug=slug,
-                name=cfg["name"],
-                icon_class=cfg["icon_class"],
+                name=status.name,
+                icon_class=status.icon_class,
                 enabled=enabled,
                 oauth_configured=oauth_configured,
                 last_publish_label=last_label,

@@ -107,7 +107,8 @@ Scoring note: ranking logic is canonically implemented in `src/domain/services/s
 - **Backend**: Python 3.13, FastAPI, Pydantic
 - **Video**: moviepy, yt-dlp, ffmpeg, PIL
 - **Storage**: TinyFlux (timeseries CSV), TinyDB (JSON)
-- **Web**: Jinja2 templates, HTMX-ready
+- **Web**: Jinja2 templates, HTMX 4.0.2
+- **Architecture**: runtime health, task logs, and publisher status/toggles are delegated through application use cases and adapters
 - **Deployment**: Docker, Docker Compose
 - **Package Management**: uv (ultrafast Python package manager)
 
@@ -156,10 +157,12 @@ TOP_MUSIC_YT_SEARCH_LANGUAGE_CODE=hi
 ✅ **Integration Check Contract Hardening** (`src/application/check_platform_connection_use_case.py`): unexpected checker failures now return consistent `IntegrationCheckResult` payloads instead of leaking exceptions upward
 ✅ **Async Isolation** (`src/infrastructure/`): Blocking integrations are isolated with `asyncio.to_thread()`
 ✅ **Retry Utilities** (`src/utils/retry.py`): Exponential backoff with jitter for resilient uploads
-✅ **Health Checks** (`/health` endpoint): Validates ffmpeg, templates, database
+✅ **Runtime Health** (`/health` endpoint): Application use cases and infrastructure/adapters now provide health checks for ffmpeg, templates, and database
 ✅ **Admin Metrics** (`/admin/metrics/status`): Persists fetch/upload/processing counters and errors through TinyFlux
+✅ **Task and Publisher Read Models**: Task logs and publisher status/toggles are delegated to application use cases backed by task-log and publisher adapters
 ✅ **Admin Security**: Production session-secret validation, hardened cookies, session revocation, CSRF validation, OAuth state validation, and protected setup mutations
 ✅ **Task Dispatch Preflight**: Validates task, publisher, force, and runner conditions before persisting queued state
+✅ **HTMX 4 Fragment Contracts**: Uses stable fragment IDs, `outerHTML` task-log swaps, and accessible 4xx mutation feedback
 ✅ **Lock-Safe Task Tracking**: Busy execution locks are reported as skipped/failed instead of successful
 ✅ **CI/CD** (`.github/workflows/ci.yml`, `.github/workflows/docker-publish.yml`): Automated testing, linting, type checking, image publishing, and pinned Ubuntu 24.04 runners
 
@@ -168,7 +171,8 @@ TOP_MUSIC_YT_SEARCH_LANGUAGE_CODE=hi
 - [ ] Separate container services for ingest/process/publish
 - [ ] Implement dead-letter queue for failed uploads
 - [ ] Add integration tests with mocked external APIs
-- [ ] Standardize SSR/HTMX auth and error fragment contracts
+- [ ] Continue standardizing SSR/HTMX auth and error fragment contracts beyond task, connection, and publisher mutations
+- [ ] Add authenticated admin browser coverage; current verified browser coverage is limited to public Playwright checks
 - [ ] Add stronger scheduler heartbeat and storage-integrity reporting
 - [ ] Consolidate remaining entrypoint dependency wiring
 - [ ] Establish measured storage migration gates for TinyDB/TinyFlux

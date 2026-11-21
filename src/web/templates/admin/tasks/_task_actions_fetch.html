@@ -4,8 +4,8 @@
   hx-headers='{"X-CSRF-Token": "{{ csrf_token(request) }}"}'
   hx-target="#tasks-feedback"
   hx-swap="outerHTML"
-  hx-disabled-elt="this"
   hx-confirm="This task can take several minutes. Continue?"
+  hx-disable="this"
   title="Manually trigger fetch from YouTube and overwrite current snapshot"
   aria-label="Trigger fetch task"
 >
@@ -19,7 +19,7 @@
     class="n-btn n-btn--outline"
     hx-get="/admin/tasks/logs/fetch"
     hx-target="#task-logs-fetch-data"
-    hx-swap="innerHTML"
+    hx-swap="outerHTML"
     title="View live task logs"
     aria-label="View task logs"
   >

@@ -64,9 +64,9 @@
           Connect &#8599;
         </a>
       {% endif %}
-      {% if p.is_connected %}
+      {% if p.is_connected and p.auth_url %}
         <a
-          href="{{ p.auth_url or '#' }}"
+          href="{{ p.auth_url }}"
           role="button"
           class="secondary outline"
           aria-label="Re-authenticate {{ p.name }}"
@@ -83,8 +83,8 @@
       hx-headers='{"X-CSRF-Token": "{{ csrf_token(request) }}"}'
       hx-target="#platform-card-{{ p.slug }}"
       hx-swap="outerHTML"
-      hx-disabled-elt="this"
       hx-indicator="#check-spinner-{{ p.slug }}"
+      hx-disable="this"
       aria-label="{{ p.check_action_label }} for {{ p.name }}"
     >
       {{ p.check_action_label }}

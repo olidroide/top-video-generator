@@ -19,7 +19,10 @@ The active architecture is hexagonal (Ports & Adapters). The migration away from
 - Expired admin sessions return a visible HTMX-compatible authentication fragment instead of an empty `403`.
 - Admin setup mutations are guarded by the admin session. YouTube OAuth callbacks validate a one-time state, and TikTok cookies are submitted from a valid non-nested form.
 - Logout revokes the captured server-known admin session identifier. Busy execution locks return a skipped result so task tracking cannot report false success.
-- Route thinness and the Jinja2/HTMX fragment contract remain priority P1 hardening areas.
+- HTMX 4.0.2 admin fragments use stable IDs for same-target swaps, including accessible mutation errors because 4xx response bodies are swappable.
+- Admin task entrypoints are hidden behind an injected `AdminTaskRunnerResolver` web delivery adapter; routes validate, render, and schedule without importing entrypoints.
+- Runtime health, task logs, and publisher status/toggle flows are delegated to application use cases with infrastructure/adapters; routes no longer perform those integrations directly.
+- Broader HTMX contract drift and authenticated browser testing remain P1 work; verified unit/public Playwright checks do not cover authenticated admin browser flows.
 - TinyDB and TinyFlux remain retained; no SQLite/SQLAlchemy migration is active and no migration readiness gate is currently established.
 
 ## Current Layers
@@ -112,8 +115,8 @@ This pattern keeps web routes thin and improves deterministic test setup.
 | Execution lock | Fetch, vertical, and weekly entrypoints return whether the execution lock was acquired. Admin task tracking records `FAILED` for busy locks instead of `SUCCESS`. | Keep runner return values explicit and preserve lock-skipped semantics across entrypoints and tests. |
 | OAuth/setup | YouTube setup uses a one-time session state and the setup/TikTok mutation routes require admin authentication. | Preserve state mismatch/logout behavior and keep setup forms single and non-nested. |
 | Task status | `TaskRunState` is persisted in TinyFlux; the admin use case derives a 3-minute `RUNNING` window from the latest queued event and later terminal events. | Preserve durable terminal events and derived transient status; expose it through typed use cases, not route-local state. |
-| SSR/HTMX | Admin routes use Jinja2 SSR and HTMX partial templates. | Keep full-page SSR and fragment responses distinct, and preserve fragment IDs/status/labels under HTMX contract tests. |
-| Route thinness | Split route modules exist, with dependencies and use cases available through `src/web/dependencies.py`. | Keep route handlers limited to HTTP validation, use-case dispatch, redirects, and rendering; no business or storage orchestration in routes. |
+| SSR/HTMX | Admin routes use Jinja2 SSR and HTMX 4.0.2 partials. Mutation failures return visible fragments whose root ID matches the active target. | Keep full-page SSR and fragment responses distinct, and preserve fragment IDs/status/labels under HTMX contract tests. |
+| Route thinness | Task runners use an injected resolver; runtime health, task logs, and publisher status/toggle use application use cases and adapters. Route handlers do not read infrastructure or resolve entrypoints directly. | Keep route handlers limited to HTTP validation, use-case dispatch, background-task scheduling, redirects, and rendering; no business, entrypoint, or storage orchestration in routes. |
 | Metrics routes | Operational metrics persist in TinyFlux and `GET /admin/metrics/status` exposes status. `/metrics` and `/metrics/increment/...` do not exist. | Preserve the admin metrics contract and add tests; do not document or rely on absent `/metrics` routes. |
 
 ## Async Publishing Pattern
@@ -241,7 +244,7 @@ Admin panel now shows 7-day task execution timeline with:
 
 1. **P0 complete — Session and mutation security:** production rejects missing/weak session secrets, session cookies are hardened, and admin mutations validate session-bound CSRF tokens.
 2. **P0 complete — Task-trigger preflight:** method, publisher, and force parameters are validated before runner resolution and `QUEUED` persistence.
-3. **P1 — Web contract hardening:** keep split FastAPI routes thin and preserve Jinja2 SSR/HTMX fragment IDs, labels, statuses, redirects, and accessible auth/error feedback under route and fragment tests.
+3. **P1 — Web contract hardening:** keep split FastAPI routes thin and preserve Jinja2 SSR/HTMX fragment IDs, labels, statuses, redirects, and accessible auth/error feedback; authenticated admin browser coverage and broader contract drift remain.
 4. **P1 — Operational visibility:** continue hardening task history, scheduler heartbeat/error reporting, storage integrity, and the persisted metrics/status contract.
 5. **P2 — Publisher and entrypoint wiring:** reduce repeated publish dependency wiring and keep application orchestration outside entrypoints and routes.
 6. **P2 — Storage migration readiness:** retain TinyDB/TinyFlux; collect concrete concurrency, backup, query, and retention evidence before considering SQLite/SQLAlchemy migration. No migration is currently active.
@@ -268,7 +271,7 @@ Canonical task states and their sources of truth:
 1. **P0 complete production configuration:** production startup validates the session secret and cookie policy is production-safe.
 2. **P0 complete mutation protection:** admin POST mutations validate session-bound CSRF tokens.
 3. **P0 complete task dispatch preflight:** trigger parameters are validated and runner resolution occurs before `QUEUED` persistence.
-4. **P1 web contracts:** test Jinja2 SSR and HTMX partial IDs, status labels, redirects, auth/error fragments, and thin route dispatch.
+4. **P1 web contracts:** test Jinja2 SSR and HTMX partial IDs, status labels, redirects, auth/error fragments, thin route dispatch, and authenticated admin browser flows not yet covered by public Playwright checks.
 5. **P1 operational observability:** retain durable terminal `TaskRunState` events and harden task history, heartbeat/error reporting, and `/admin/metrics/status`.
 6. **P2 storage readiness:** keep TinyDB/TinyFlux; base any later migration decision on concrete concurrency, backup, query, retention, and write-latency evidence.
 

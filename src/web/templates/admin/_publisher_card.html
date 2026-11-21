@@ -43,8 +43,8 @@
         hx-headers='{"X-CSRF-Token": "{{ csrf_token(request) }}"}'
         hx-target="#publisher-card-{{ pub.slug }}"
         hx-swap="outerHTML"
-        hx-disabled-elt="this"
         hx-indicator="#check-auth-spinner-{{ pub.slug }}"
+        hx-disable="this"
         aria-label="{{ pub.auth_check_action_label }} for {{ pub.name }}"
       >
         {{ pub.auth_check_action_label }}
@@ -66,8 +66,8 @@
         hx-headers='{"X-CSRF-Token": "{{ csrf_token(request) }}"}'
         hx-target="#publisher-card-{{ pub.slug }}"
         hx-swap="outerHTML"
-        hx-disabled-elt="this"
         hx-indicator="#toggle-spinner-{{ pub.slug }}"
+        hx-disable="this"
         {% if pub.enabled %}checked{% endif %}
       />
       <span class="n-toggle-track"></span>

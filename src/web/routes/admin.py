@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import secrets
-from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, cast
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Form, Header, Request
@@ -18,23 +18,22 @@ from src.application.trigger_admin_task_use_case import TriggerAdminTaskRequest
 from src.domain.models import IntegrationCheckResult, IntegrationPlatform
 from src.web.csrf import get_csrf_token, is_valid_csrf_token
 from src.web.dependencies import (
+    AdminTaskRunnerResolverDep,
     CheckPlatformConnectionUseCaseDep,
+    GetAdminPublishersUseCaseDep,
+    GetAdminTaskLogsUseCaseDep,
     GetAdminTaskStatusUseCaseDep,
     GetOperationalMetricsUseCaseDep,
-    PublisherStateDep,
-    PublisherStateWriterDep,
-    ReleaseRepositoryDep,
-    TimeSeriesRepositoryDep,
+    GetSystemHealthUseCaseDep,
+    TogglePublisherUseCaseDep,
     TriggerAdminTaskUseCaseDep,
     VerifyPublishedVideosUseCaseDep,
     get_settings,
     get_setup_page_use_case,
 )
-from src.web.routes import ops as ops_routes
 from src.web.state import (
     ADMIN_SESSION_ID_KEY,
     ADMIN_SESSION_KEY,
-    get_app_version,
     is_admin_authenticated,
     logger,
     templates,
@@ -81,6 +80,21 @@ def _redirect_non_htmx_fragment(request: Request) -> Response | None:
     if request.headers.get("HX-Request") == "true":
         return None
     return RedirectResponse("/admin", status_code=HTTP_303_SEE_OTHER)
+
+
+def _admin_action_error(
+    request: Request,
+    *,
+    target_id: str,
+    message: str,
+    status_code: int,
+) -> Response:
+    return templates.TemplateResponse(
+        request=request,
+        name="admin/_action_error.html",
+        context={"request": request, "target_id": target_id, "message": message},
+        status_code=status_code,
+    )
 
 
 def _password_matches(submitted: str, expected: str) -> bool:
@@ -212,9 +226,8 @@ async def admin_connections(
     settings: Annotated[AppSettings, Depends(get_settings)],
     task_status_use_case: GetAdminTaskStatusUseCaseDep,
     metrics_use_case: GetOperationalMetricsUseCaseDep,
-    timeseries_repo: TimeSeriesRepositoryDep,
-    publisher_state: PublisherStateDep,
-    release_repo: ReleaseRepositoryDep,
+    health_use_case: GetSystemHealthUseCaseDep,
+    publishers_use_case: GetAdminPublishersUseCaseDep,
 ) -> Response:
     if not settings.admin_password:
         return HTMLResponse(status_code=503, content="Admin password not configured")
@@ -223,19 +236,10 @@ async def admin_connections(
     ctx = await _build_connections_context(request, use_case, settings)
     tasks_vm = build_admin_tasks_view_model(task_status_use_case.execute())
     metrics_vm = build_admin_metrics_view_model(metrics_use_case.execute().to_dict())
-    checks = {
-        "ffmpeg": ops_routes.check_ffmpeg(),
-        "templates": ops_routes.check_templates(settings),
-        "database": ops_routes.check_database(timeseries_repo),
-        "timeseries": ops_routes.check_timeseries_freshness(timeseries_repo),
-    }
-    overall_status = "healthy" if all(check["status"] == "ok" for check in checks.values()) else "unhealthy"
-    health = {"status": overall_status, "version": get_app_version(), "checks": checks}
+    health = await asyncio.to_thread(health_use_case.execute)
     connectors_vm = build_admin_data_connectors_view_model(settings=settings)
     publishers_vm = build_admin_publishers_view_model(
-        state_reader=publisher_state,
-        release_store=release_repo,
-        settings=settings,
+        publisher_statuses=publishers_use_case.execute(),
     )
     ctx["tasks"] = tasks_vm
     ctx["format_timeline_timestamp"] = format_timeline_timestamp
@@ -280,12 +284,23 @@ async def admin_connection_check(
     auth_error = _admin_auth_error(request)
     if auth_error is not None:
         return auth_error
+    platform = platform.strip().lower()
     if not is_valid_csrf_token(request, csrf_token):
-        return HTMLResponse(status_code=403, content="Invalid CSRF token")
+        return _admin_action_error(
+            request,
+            target_id=f"platform-card-{platform}",
+            message="Invalid CSRF token",
+            status_code=403,
+        )
 
     integration_platform = _parse_integration_platform(platform)
     if integration_platform is None:
-        return HTMLResponse(status_code=404, content="")
+        return _admin_action_error(
+            request,
+            target_id=f"platform-card-{platform}",
+            message=f"Unsupported platform '{platform}'.",
+            status_code=404,
+        )
 
     check_result = await check_use_case.execute(CheckPlatformConnectionRequest(platform=integration_platform))
     ctx = await _build_connections_context(
@@ -298,7 +313,12 @@ async def admin_connection_check(
     view_model = cast("AdminConnectionsViewModel", ctx["vm"])
     platform_vm = get_platform_connection_view_model(view_model, platform)
     if platform_vm is None:
-        return HTMLResponse(status_code=404, content="")
+        return _admin_action_error(
+            request,
+            target_id=f"platform-card-{platform}",
+            message=f"Platform '{platform}' was not found.",
+            status_code=404,
+        )
 
     return templates.TemplateResponse(
         request=request,
@@ -310,8 +330,7 @@ async def admin_connection_check(
 @router.get("/health/status", response_class=HTMLResponse)
 async def admin_health_status(
     request: Request,
-    settings: Annotated[Any, Depends(get_settings)],
-    timeseries_repo: TimeSeriesRepositoryDep,
+    health_use_case: GetSystemHealthUseCaseDep,
 ) -> Response:
     """HTMX partial — returns the #health-checks fragment only."""
     auth_error = _admin_auth_error(request)
@@ -320,14 +339,7 @@ async def admin_health_status(
     fragment_redirect = _redirect_non_htmx_fragment(request)
     if fragment_redirect is not None:
         return fragment_redirect
-    checks = {
-        "ffmpeg": ops_routes.check_ffmpeg(),
-        "templates": ops_routes.check_templates(settings),
-        "database": ops_routes.check_database(timeseries_repo),
-        "timeseries": ops_routes.check_timeseries_freshness(timeseries_repo),
-    }
-    overall_status = "healthy" if all(c["status"] == "ok" for c in checks.values()) else "unhealthy"
-    health: dict[str, Any] = {"status": overall_status, "version": get_app_version(), "checks": checks}
+    health = await asyncio.to_thread(health_use_case.execute)
     return templates.TemplateResponse(
         request=request,
         name="admin/_health_status.html",
@@ -387,45 +399,13 @@ async def admin_metrics_status(
     )
 
 
-def _resolve_task_runner(
-    *,
-    method: str,
-    force: bool,
-    normalized_publisher: str | None,
-) -> Any:
-    if method == "fetch":
-        from src.entrypoints.fetch_data import main_async as fetch_main_async
-
-        async def _run_fetch_task() -> bool:
-            return await fetch_main_async(force_fetch=force)
-
-        return _run_fetch_task
-    if method == "daily":
-        from src.entrypoints.publish_vertical import main_async as publish_vertical_main_async
-
-        async def _run_daily_task() -> bool:
-            return await publish_vertical_main_async(
-                target_publishers=(normalized_publisher,) if normalized_publisher else None,
-            )
-
-        return _run_daily_task
-    if method == "weekly":
-        from src.entrypoints.publish_video import main_async as publish_weekly_main_async
-
-        async def _run_weekly_task() -> bool:
-            return await publish_weekly_main_async()
-
-        return _run_weekly_task
-    msg = f"Unsupported task method '{method}'"
-    raise ValueError(msg)
-
-
 @router.post("/tasks/{method}/trigger", response_class=HTMLResponse)
 async def trigger_admin_task(
     request: Request,
     method: str,
     background_tasks: BackgroundTasks,
     trigger_use_case: TriggerAdminTaskUseCaseDep,
+    task_runner_resolver: AdminTaskRunnerResolverDep,
     force: bool = False,
     publisher: str | None = None,
     csrf_token: Annotated[str | None, Header(alias="X-CSRF-Token")] = None,
@@ -435,7 +415,12 @@ async def trigger_admin_task(
     if auth_error is not None:
         return auth_error
     if not is_valid_csrf_token(request, csrf_token):
-        return HTMLResponse(status_code=403, content="Invalid CSRF token")
+        return _admin_action_error(
+            request,
+            target_id="tasks-feedback",
+            message="Invalid CSRF token",
+            status_code=403,
+        )
 
     trigger_request = TriggerAdminTaskRequest(
         task_method=method,
@@ -453,10 +438,10 @@ async def trigger_admin_task(
         )
 
     try:
-        task_fn = _resolve_task_runner(
-            method=method,
-            force=force,
-            normalized_publisher=preflight.normalized_publisher,
+        task_fn = task_runner_resolver.resolve(
+            method,
+            force,
+            preflight.normalized_publisher,
         )
     except ValueError as exc:
         return templates.TemplateResponse(
@@ -508,8 +493,7 @@ async def admin_verify_published(
 async def admin_task_logs(
     request: Request,
     method: str,
-    task_status_use_case: GetAdminTaskStatusUseCaseDep,
-    settings: Annotated[AppSettings, Depends(get_settings)],
+    logs_use_case: GetAdminTaskLogsUseCaseDep,
 ) -> Response:
     """HTMX partial — returns live log lines for a running task."""
     auth_error = _admin_auth_error(request)
@@ -519,41 +503,22 @@ async def admin_task_logs(
     if fragment_redirect is not None:
         return fragment_redirect
 
-    valid_methods = {"fetch", "daily", "weekly"}
-    if method not in valid_methods:
+    try:
+        snapshot = logs_use_case.execute(method)
+    except ValueError:
         return HTMLResponse(status_code=404, content="")
-
-    log_path = Path(settings.log_file_path)
-    if not log_path.is_file():  # noqa: ASYNC240
-        return templates.TemplateResponse(
-            request=request,
-            name="admin/_task_logs.html",
-            context={"request": request, "method": method, "lines": [], "task_complete": True},
-        )
-
-    task_started_at = task_status_use_case.get_task_started_at(method)
-    latest_status = task_status_use_case.execute().latest_status_by_method.get(method)
-    task_complete = latest_status not in ("queued", None)
-
-    lines = _read_log_lines(log_path, task_started_at)
 
     return templates.TemplateResponse(
         request=request,
         name="admin/_task_logs.html",
         context={
             "request": request,
-            "method": method,
-            "lines": lines,
-            "task_complete": task_complete,
+            "method": snapshot.method,
+            "logs_slot_id": snapshot.logs_slot_id,
+            "lines": snapshot.lines,
+            "task_complete": snapshot.task_complete,
         },
     )
-
-
-def _read_log_lines(log_path: Path, since_timestamp: float | None) -> list[dict[str, str]]:
-    """Delegate to shared log utils."""
-    from src.shared.log_utils import read_log_lines_since
-
-    return read_log_lines_since(log_path, since_timestamp, max_lines=80)
 
 
 @router.get("/connectors/status", response_class=HTMLResponse)
@@ -579,9 +544,7 @@ async def admin_connectors_status(
 @router.get("/publishers/status", response_class=HTMLResponse)
 async def admin_publishers_status(
     request: Request,
-    publisher_state: PublisherStateDep,
-    release_repo: ReleaseRepositoryDep,
-    settings: Annotated[AppSettings, Depends(get_settings)],
+    publishers_use_case: GetAdminPublishersUseCaseDep,
 ) -> Response:
     """HTMX partial — returns the #publishers-grid fragment."""
     auth_error = _admin_auth_error(request)
@@ -591,9 +554,7 @@ async def admin_publishers_status(
     if fragment_redirect is not None:
         return fragment_redirect
     publishers = build_admin_publishers_view_model(
-        state_reader=publisher_state,
-        release_store=release_repo,
-        settings=settings,
+        publisher_statuses=publishers_use_case.execute(),
     )
     return templates.TemplateResponse(
         request=request,
@@ -602,46 +563,47 @@ async def admin_publishers_status(
     )
 
 
-_VALID_PUBLISHER_SLUGS = {"youtube", "tiktok", "instagram"}
-
-
 @router.post("/publishers/{slug}/toggle", response_class=HTMLResponse)
 async def toggle_publisher(
     request: Request,
     slug: str,
-    publisher_state: PublisherStateDep,
-    publisher_state_writer: PublisherStateWriterDep,
-    release_repo: ReleaseRepositoryDep,
-    settings: Annotated[AppSettings, Depends(get_settings)],
+    toggle_use_case: TogglePublisherUseCaseDep,
+    publishers_use_case: GetAdminPublishersUseCaseDep,
     csrf_token: Annotated[str | None, Header(alias="X-CSRF-Token")] = None,
 ) -> Response:
     """HTMX endpoint — toggle publisher enabled state."""
     auth_error = _admin_auth_error(request)
     if auth_error is not None:
         return auth_error
+    slug = slug.strip().lower()
     if not is_valid_csrf_token(request, csrf_token):
-        return HTMLResponse(status_code=403, content="Invalid CSRF token")
-    if slug not in _VALID_PUBLISHER_SLUGS:
-        return HTMLResponse(status_code=404, content="")
-
-    current_enabled = publisher_state.is_enabled(slug)
-    next_enabled = not current_enabled
-    publisher_state_writer.set_enabled(slug, next_enabled)
-    logger.info(
-        "admin.publisher_toggled",
-        slug=slug,
-        enabled=next_enabled,
-        remote=request.client.host if request.client else "unknown",
-    )
+        return _admin_action_error(
+            request,
+            target_id=f"publisher-card-{slug}",
+            message="Invalid CSRF token",
+            status_code=403,
+        )
+    try:
+        toggle_use_case.execute(slug)
+    except ValueError:
+        return _admin_action_error(
+            request,
+            target_id=f"publisher-card-{slug}",
+            message=f"Unsupported publisher '{slug}'.",
+            status_code=404,
+        )
 
     publishers = build_admin_publishers_view_model(
-        state_reader=publisher_state,
-        release_store=release_repo,
-        settings=settings,
+        publisher_statuses=publishers_use_case.execute(),
     )
     publisher = next((pub for pub in publishers.publishers if pub.slug == slug), None)
     if publisher is None:
-        return HTMLResponse(status_code=404, content="")
+        return _admin_action_error(
+            request,
+            target_id=f"publisher-card-{slug}",
+            message=f"Publisher '{slug}' was not found.",
+            status_code=404,
+        )
 
     return templates.TemplateResponse(
         request=request,
@@ -654,36 +616,46 @@ async def toggle_publisher(
 async def check_publisher_auth(
     request: Request,
     slug: str,
-    publisher_state: PublisherStateDep,
-    release_repo: ReleaseRepositoryDep,
     check_use_case: CheckPlatformConnectionUseCaseDep,
-    settings: Annotated[AppSettings, Depends(get_settings)],
+    publishers_use_case: GetAdminPublishersUseCaseDep,
     csrf_token: Annotated[str | None, Header(alias="X-CSRF-Token")] = None,
 ) -> Response:
     """HTMX endpoint — check auth status for a publisher and return single card."""
     auth_error = _admin_auth_error(request)
     if auth_error is not None:
         return auth_error
+    slug = slug.strip().lower()
     if not is_valid_csrf_token(request, csrf_token):
-        return HTMLResponse(status_code=403, content="Invalid CSRF token")
-    if slug not in _VALID_PUBLISHER_SLUGS:
-        return HTMLResponse(status_code=404, content="")
-
+        return _admin_action_error(
+            request,
+            target_id=f"publisher-card-{slug}",
+            message="Invalid CSRF token",
+            status_code=403,
+        )
     integration_platform = _parse_integration_platform(slug)
     if integration_platform is None:
-        return HTMLResponse(status_code=404, content="")
+        return _admin_action_error(
+            request,
+            target_id=f"publisher-card-{slug}",
+            message=f"Unsupported publisher '{slug}'.",
+            status_code=404,
+        )
 
     check_result = await check_use_case.execute(CheckPlatformConnectionRequest(platform=integration_platform))
+    publisher_statuses = publishers_use_case.execute()
 
     publishers = build_admin_publishers_view_model(
-        state_reader=publisher_state,
-        release_store=release_repo,
-        settings=settings,
+        publisher_statuses=publisher_statuses,
         check_results={slug: check_result},
     )
     publisher = next((pub for pub in publishers.publishers if pub.slug == slug), None)
     if publisher is None:
-        return HTMLResponse(status_code=404, content="")
+        return _admin_action_error(
+            request,
+            target_id=f"publisher-card-{slug}",
+            message=f"Publisher '{slug}' was not found.",
+            status_code=404,
+        )
 
     return templates.TemplateResponse(
         request=request,

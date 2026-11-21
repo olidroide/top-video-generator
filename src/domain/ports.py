@@ -16,6 +16,8 @@ if TYPE_CHECKING:
         Platform,
         PublishingResult,
         Release,
+        SystemHealthSnapshot,
+        TaskLogLine,
         TaskMethod,
         TaskRunState,
         TaskRunStatus,
@@ -228,3 +230,16 @@ class PublisherStateWriter(Protocol):
 
 
 class PublisherStateStore(PublisherStateReader, PublisherStateWriter, Protocol): ...
+
+
+class SystemHealthChecker(Protocol):
+    def check_health(self) -> SystemHealthSnapshot: ...
+
+
+class TaskLogReader(Protocol):
+    def read_log_lines_since(
+        self,
+        since_timestamp: float | None,
+        *,
+        max_lines: int = 80,
+    ) -> list[TaskLogLine]: ...

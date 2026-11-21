@@ -4,7 +4,7 @@ import re
 from datetime import UTC, datetime
 from enum import StrEnum
 
-from pydantic import BaseModel, computed_field
+from pydantic import BaseModel, Field, computed_field
 
 _NOISE_TOKENS: frozenset[str] = frozenset(
     {
@@ -111,6 +111,38 @@ class IntegrationCheckResult(BaseModel, frozen=True):
     is_publish_target: bool
     message: str | None = None
     checked_at: datetime = datetime.now(UTC)
+
+
+class HealthCheckItem(BaseModel, frozen=True):
+    """One component in a system health snapshot."""
+
+    name: str
+    status: str
+    message: str = ""
+
+
+class SystemHealthSnapshot(BaseModel, frozen=True):
+    """Point-in-time system health used by operational and admin routes."""
+
+    status: str
+    version: str = "0.0.0"
+    checks: dict[str, HealthCheckItem] = Field(default_factory=dict)
+
+
+class TaskLogLine(BaseModel, frozen=True):
+    """One classified task log line."""
+
+    text: str
+    level: str = "info"
+
+
+class TaskLogSnapshot(BaseModel, frozen=True):
+    """Task log fragment for a stable SSR/HTMX swap target."""
+
+    method: str
+    logs_slot_id: str
+    lines: tuple[TaskLogLine, ...] = ()
+    task_complete: bool
 
 
 class Channel(BaseModel):

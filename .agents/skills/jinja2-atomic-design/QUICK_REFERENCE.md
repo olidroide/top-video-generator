@@ -1,197 +1,175 @@
-# Jinja2 Atomic Design - Quick Reference
+# Jinja2 + PicoCSS + HTMX 4 Quick Reference
 
-## Component Template
+## Project Paths
+
+```text
+src/web/templates/
+  base.html                         # shared public layout
+  macros.html                       # shared macro collection
+  index.html
+  setup.html
+  common/partials/async_content.html
+  admin/base.html                   # admin layout
+  admin/connections.html
+  admin/_connections_status.html    # response fragment
+  admin/tasks/_task_card_shell.html
+```
+
+Use `.html` consistently. Prefer `_name.html` for a response fragment when
+that matches its neighbors, and keep domain fragments next to their pages.
+
+## Small Component
 
 ```jinja
-{# templates/[common|{domain}]/partials/component_name.html.jinja #}
-{#
-  Atomic Component: Component Name
-  Category: Atom | Molecule | Organism
-
-  Purpose: One-line description
-
-  Composed of: (for Molecules/Organisms)
-    - atom_component (atom)
-    - molecule_component (molecule)
-
-  Usage:
-    {% from 'path/to/component.html.jinja' import component_name %}
-    {{ component_name(param='value') }}
-
-  Parameters:
-    - param1 (type): Description. Default: 'value'
-    - param2 (type|None): Description. Required.
-
-  HTMX Integration: (if applicable)
-    - Target: #element-id
-    - Triggers: click, input
-    - Swap: innerHTML, outerHTML
-#}
-
-{% from 'common/partials/dependency.html.jinja' import dependency %}
-
-{% macro component_name(param1='default', param2=None) -%}
-  <div class="{{ param1 }}">
-    {# Implementation #}
-  </div>
+{# src/web/templates/common/partials/status_badge.html #}
+{% macro status_badge(label, tone='neutral') -%}
+  {% set tones = ['success', 'warning', 'danger', 'neutral'] %}
+  {% set resolved_tone = tone if tone in tones else 'neutral' %}
+  <span class="status-badge" data-tone="{{ resolved_tone }}">
+    {{ label }}
+  </span>
 {%- endmacro %}
 ```
 
-## Decision Tree
-
-```mermaid
-graph TD
-    Start[Need UI Component] --> Q1{Exists 3+ times?}
-    Q1 -->|No| Keep[Keep inline]
-    Q1 -->|Yes| Q2{Single element?}
-
-    Q2 -->|Yes| Atom[Create Atom<br/>common/partials/]
-    Q2 -->|No| Q3{2-3 atoms combined?}
-
-    Q3 -->|Yes| Q4{Domain-specific?}
-    Q3 -->|No| Q5{Complex section?}
-
-    Q4 -->|Yes| MoleculeD[Create Molecule<br/>{domain}/partials/]
-    Q4 -->|No| MoleculeC[Create Molecule<br/>common/partials/]
-
-    Q5 -->|Yes| Organism[Create Organism<br/>{domain}/partials/]
-    Q5 -->|No| Template[Create Template<br/>{domain}/]
+```jinja
+{% from 'common/partials/status_badge.html' import status_badge %}
+{{ status_badge('Connected', tone='success') }}
 ```
 
-## File Structure
+Prefer immutable scalar parameters. If a caller must supply optional structured
+data, use `None` and construct a local value inside the macro; never use a
+mutable mapping as a default.
 
-```text
-templates/
-  common/
-    partials/
-      file_source_icon.html.jinja  # ← Atom (reusable)
-      icons.html.jinja
-      tooltip.html.jinja
-
-  data_management/
-    files/
-      partials/
-        file_name_cell.html.jinja  # ← Molecule (domain)
-        file_table_row.html.jinja  # ← Organism (domain)
-        status_pill.html.jinja
-      index.html.jinja             # ← Template/Page
-```
-
-## Refactoring Workflow
-
-1. **Identify**: Find duplicate code (3+ times)
-   ```bash
-   grep -r "pattern" templates/
-   ```
-
-2. **Categorize**: Atom, Molecule, or Organism?
-   - Atom: Single element (icon, button)
-   - Molecule: 2-3 atoms (file + icon)
-   - Organism: Complex section (table row)
-
-3. **Extract**: Create new component file
-   ```bash
-   vim templates/common/partials/component_name.html.jinja
-   ```
-
-4. **Document**: Add docstring with usage
-
-5. **Parameterize**: Add default parameters
-
-6. **Update consumers**: Replace duplicates
-   ```jinja
-   {% from 'common/partials/component.html.jinja' import component %}
-   {{ component(param='value') }}
-   ```
-
-7. **Test**: Visual + HTMX interactions
-
-8. **Delete**: Remove old duplicate code
-
-## Checklist
-
-- [ ] Component has docstring
-- [ ] Usage examples included
-- [ ] Parameters with defaults
-- [ ] Correct location (common vs domain)
-- [ ] All consumers updated
-- [ ] HTMX still works
-- [ ] Old code deleted
-- [ ] Visual regression passed
-
-## Common Patterns
-
-### Conditional Rendering
+## Caller Slot
 
 ```jinja
-{% macro status_badge(status) %}
-  {% set styles = {
-    'active': 'bg-green-100 text-green-800',
-    'pending': 'bg-yellow-100 text-yellow-800'
-  } %}
-  <span class="badge {{ styles.get(status, 'bg-gray-100') }}">
-    {{ status | title }}
-  </span>
-{% endmacro %}
+{% macro article_card(title) -%}
+  <article>
+    <header><h3>{{ title }}</h3></header>
+    <div>{{ caller() }}</div>
+  </article>
+{%- endmacro %}
+
+{% call article_card('Connection') %}
+  <p>{{ connection.status_label }}</p>
+{% endcall %}
 ```
 
-### Size Variants
+## PicoCSS Form with HTMX
 
 ```jinja
-{% macro icon(name, size='h-6 w-6') %}
-  <span class="{{ size }}">
-    <svg>...</svg>
-  </span>
-{% endmacro %}
+<form
+  id="publish-form"
+  method="post"
+  action="/publish"
+  hx-post="/publish"
+  hx-target="#publish-result"
+  hx-swap="innerHTML"
+  hx-headers='{"X-CSRF-Token": "{{ csrf_token(request) }}"}'
+  aria-busy="false">
+  <label>
+    Video
+    <input name="video_id" required>
+  </label>
+  <button type="submit">
+    Publish
+    <span class="htmx-indicator" aria-hidden="true">…</span>
+  </button>
+</form>
+
+<div id="publish-result" aria-live="polite"></div>
 ```
 
-### HTMX Target
+The normal form submission remains a progressive-enhancement fallback. The
+route returns a fragment only for an HTMX request; otherwise it returns a 303
+after success or a complete page for validation errors.
+
+## GET, POST, Polling, and Confirmation
 
 ```jinja
-{% macro row(item) %}
-  <tr id="item-{{ item.id }}" hx-swap="outerHTML">
-    {# content #}
-  </tr>
-{% endmacro %}
+<section
+  id="tasks-grid"
+  hx-get="/admin/tasks/status"
+  hx-trigger="every 3s"
+  hx-target="#tasks-grid"
+  hx-swap="outerHTML"
+  aria-live="polite">
+  {{ caller() }}
+</section>
+
+<button
+  type="button"
+  hx-post="/admin/tasks/daily/trigger"
+  hx-headers='{"X-CSRF-Token": "{{ csrf_token(request) }}"}'
+  hx-target="#task-feedback"
+  hx-swap="innerHTML"
+  hx-confirm="Start the daily task?">
+  Start
+</button>
 ```
 
-## Anti-Patterns
+`hx-target`, `hx-swap`, `hx-headers`, and `hx-confirm` are direct attributes
+on the request element, so they need no suffix.
 
-❌ **Hard-coded values**
+## Explicit HTMX 4 Inheritance
 
 ```jinja
-{% macro icon() %}
-  <span class="h-6 w-6 text-blue-500">...</span>
-{% endmacro %}
+<div hx-target:inherited="#task-feedback" hx-swap:inherited="innerHTML">
+  <button hx-post="/admin/tasks/fetch/trigger">Fetch</button>
+  <button hx-post="/admin/tasks/daily/trigger">Daily</button>
+</div>
 ```
 
-✅ **Parameterized**
+Inheritance is explicit in v4. Do not assume a plain ancestor attribute is
+inherited.
+
+## Fragment Shape
 
 ```jinja
-{% macro icon(size='h-6 w-6', color='text-blue-500') %}
-  <span class="{{ size }} {{ color }}">...</span>
-{% endmacro %}
+<section id="tasks-grid" aria-live="polite">
+  {% for task in tasks %}
+    {% include 'admin/tasks/_task_card_shell.html' %}
+  {% endfor %}
+</section>
 ```
 
-❌ **God component**
+The fragment root ID must match its target for `outerHTML`; otherwise the next
+poll or action cannot find its replacement.
 
-```jinja
-{% macro everything(item, user, settings, permissions) %}
-  {# 200 lines #}
-{% endmacro %}
-```
+## Response Codes
 
-✅ **Focused components**
+HTMX 4 swaps all response codes except 204/304. A 400 or 500 body therefore
+swaps into the target, and 403 is handled the same way as other swappable
+codes. Return sanitized, intentional HTML for errors. Use an `HX-Redirect`
+response header when an HTMX request must navigate, and a normal 303 for direct
+form submissions.
 
-```jinja
-{% macro icon(source) %}...{% endmacro %}
-{% macro name(file) %}...{% endmacro %}
-{% macro actions(file, user) %}...{% endmacro %}
-```
+## Busy and Focus
 
-## Resources
+- Add an `htmx-indicator` for visible progress.
+- Replace v2 `hx-disabled-elt="this"` with HTMX 4 `hx-disable="this"` on the
+  initiating control. During the request, HTMX adds native `disabled` and
+  prevents further clicks.
+- Use `hx-ignore` for the old v2 `hx-disable` meaning: opt the element out of
+  HTMX processing.
+- Set and clear `aria-busy` on the owned result region.
+- Announce concise outcomes through an `aria-live` region.
+- Prefer replacing the smallest stable fragment. If a focused control disappears,
+  move focus to the corresponding replacement or a visible result heading.
 
-- Full Skill: `.agents/skills/jinja2-atomic-design/SKILL.md`
-- Example Atom: `templates/common/partials/file_source_icon.html.jinja`
-- Example Organism: `templates/data_management/files/partials/file_table_row.html.jinja`
-- Copilot Instructions: `.github/copilot-instructions.md` (Frontend Patterns section)
+## Quality Checklist
+
+- [ ] Semantic page works without JavaScript
+- [ ] GET/POST URL, method, and CSRF are correct
+- [ ] Target exists and fragment root ID is stable
+- [ ] 4xx/5xx body is a safe, visible fragment
+- [ ] OOB/partial targets have existing stable IDs
+- [ ] Polling has a clear stop condition
+- [ ] Loading, live announcement, keyboard focus checked
+
+## Official References
+
+- <https://four.htmx.org/docs.md>
+- <https://four.htmx.org/llms-full.txt>
+- <https://four.htmx.org/docs/whats-new-in-htmx-4/#attributes>
+- <https://four.htmx.org/reference/attributes/hx-disable/#syntax>

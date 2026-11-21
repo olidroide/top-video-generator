@@ -110,7 +110,9 @@ async def index(
 
 ## HTMX Partial Responses
 
-HTMX partials are regular routes that return a fragment template. Never return a full page from an HTMX swap target.
+HTMX partial routes are regular HTML routes returning an intentional fragment.
+Place templates under `src/web/templates/**/*.html`, give each fragment root a
+stable ID, and never return a full page layout for an active swap target.
 
 ```python
 @router.get("/partials/video-list", response_class=HTMLResponse)
@@ -123,6 +125,26 @@ async def video_list_partial(
         request, "partials/video_list.html", {"videos": result.videos}
     )
 ```
+
+- Keep `method` and `action` valid on forms for non-JavaScript navigation.
+- Detect HTMX with `request.headers.get("HX-Request") == "true"`. Return a 303
+  after successful direct POSTs; use `HX-Redirect` for an HTMX client redirect.
+- Apply CSRF and authentication checks to both HTMX and direct requests.
+- HTMX 4 swaps all response bodies except 204/304, including 400/500 and 403.
+  Return sanitized, HTMX-visible 4xx/5xx fragments rather than relying on v2
+  no-swap behavior.
+- A fragment can include ordinary `hx-swap-oob` HTML with stable IDs for
+  additional targets. `<hx-partial>` is also available for explicit multi-target
+  responses; neither requires an extra Jinja fragment package.
+- Keep focus, `aria-busy`, live announcements, and native busy/disabled state
+  intentional when a fragment replaces the active control.
+- HTMX 4 replaces v2 `hx-disabled-elt="this"` with `hx-disable="this"`. During
+  the request HTMX adds `disabled` and prevents further clicks. The old v2
+  processing opt-out is now `hx-ignore` (official migration:
+  <https://four.htmx.org/docs/whats-new-in-htmx-4/#attributes>; `hx-disable`
+  syntax: <https://four.htmx.org/reference/attributes/hx-disable/#syntax>).
+- HTMX 4 inheritance is explicit: ancestor attributes use `:inherited`; direct
+  `hx-target`, `hx-swap`, `hx-headers`, and `hx-confirm` do not.
 
 ## Form Handling
 

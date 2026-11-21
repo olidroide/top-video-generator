@@ -24,8 +24,16 @@
     aria-label="System health checks"
   >
   {% for check in health_vm.checks %}
-    {% set dot_key = 'on' if check.status == 'ok' else 'off' %}
-    {% set status_label = 'OK' if check.status == 'ok' else 'ERROR' %}
+    {% if check.status == 'ok' %}
+      {% set dot_key = 'on' %}
+      {% set status_label = 'OK' %}
+    {% elif check.status == 'warning' %}
+      {% set dot_key = 'na' %}
+      {% set status_label = 'WARNING' %}
+    {% else %}
+      {% set dot_key = 'off' %}
+      {% set status_label = 'ERROR' %}
+    {% endif %}
 
     <article
       class="platform-card {% if check.status == 'ok' %}platform-card--connected{% endif %}"

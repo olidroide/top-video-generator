@@ -1,7 +1,7 @@
 <div
-  id="task-logs-{{ method }}"
+  id="{{ logs_slot_id }}"
   class="task-logs-panel"
-  {% if not task_complete %}hx-get="/admin/tasks/logs/{{ method }}" hx-trigger="every 2s" hx-target="#task-logs-{{ method }}" hx-swap="outerHTML"{% endif %}
+  {% if not task_complete %}hx-get="/admin/tasks/logs/{{ method }}" hx-trigger="every 2s" hx-target="#{{ logs_slot_id }}" hx-swap="outerHTML"{% endif %}
 >
   {% if lines %}
     <details open>

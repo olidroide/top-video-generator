@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock
 
+from src.application.get_admin_publishers_use_case import AdminPublishersStatusResult, AdminPublisherStatus
 from src.application.get_admin_task_status_use_case import TaskStatusResult
 from src.domain.models import IntegrationCheckResult, IntegrationCheckStatus, IntegrationPlatform, Release
 from src.web.viewmodels import build_admin_publishers_view_model, build_admin_tasks_view_model
@@ -273,6 +274,42 @@ class TestBuildAdminPublishersViewModel:
         store.get_latest_release = get_latest_release
         return store
 
+    def _make_status_result(
+        self,
+        *,
+        state_reader: MagicMock,
+        release_store: MagicMock,
+        settings: MagicMock,
+    ) -> AdminPublishersStatusResult:
+        """Construct application status data for view-model builder calls."""
+        configured_by_slug = {
+            "youtube": bool(settings.yt_client_secret_file),
+            "tiktok": bool(settings.tiktok_cookies_file or settings.tiktok_user_openid),
+            "instagram": bool(settings.instagram_client_username and settings.instagram_client_password),
+        }
+        publisher_configs = (
+            ("youtube", "YouTube", "fab fa-youtube"),
+            ("tiktok", "TikTok", "fab fa-tiktok"),
+            ("instagram", "Instagram", "fab fa-instagram"),
+        )
+        statuses: list[AdminPublisherStatus] = []
+        for slug, name, icon_class in publisher_configs:
+            release = release_store.get_latest_release(
+                platform=slug.upper(),
+                release_kind="DAILY_VERTICAL",
+            )
+            statuses.append(
+                AdminPublisherStatus(
+                    slug=slug,
+                    name=name,
+                    icon_class=icon_class,
+                    enabled=state_reader.is_enabled(slug),
+                    oauth_configured=configured_by_slug[slug],
+                    latest_publish_timestamp=release.published_at if release is not None else None,
+                )
+            )
+        return AdminPublishersStatusResult(publishers=tuple(statuses))
+
     # TC-01 — Release found: slug.upper() applied correctly
     def test_release_lookup_uses_slug_upper(self) -> None:
         """Verify that platform slug is converted to uppercase for release lookup."""
@@ -285,7 +322,11 @@ class TestBuildAdminPublishersViewModel:
         settings = self._make_mock_settings()
 
         result = build_admin_publishers_view_model(
-            state_reader=state_reader, release_store=release_store, settings=settings
+            publisher_statuses=self._make_status_result(
+                state_reader=state_reader,
+                release_store=release_store,
+                settings=settings,
+            )
         )
 
         yt_publisher = next(p for p in result.publishers if p.slug == "youtube")
@@ -299,7 +340,11 @@ class TestBuildAdminPublishersViewModel:
         settings = self._make_mock_settings()
 
         result = build_admin_publishers_view_model(
-            state_reader=state_reader, release_store=release_store, settings=settings
+            publisher_statuses=self._make_status_result(
+                state_reader=state_reader,
+                release_store=release_store,
+                settings=settings,
+            )
         )
 
         yt_publisher = next(p for p in result.publishers if p.slug == "youtube")
@@ -313,7 +358,11 @@ class TestBuildAdminPublishersViewModel:
         settings = self._make_mock_settings()
 
         result = build_admin_publishers_view_model(
-            state_reader=state_reader, release_store=release_store, settings=settings
+            publisher_statuses=self._make_status_result(
+                state_reader=state_reader,
+                release_store=release_store,
+                settings=settings,
+            )
         )
 
         assert len(result.publishers) == 3
@@ -333,7 +382,11 @@ class TestBuildAdminPublishersViewModel:
         settings = self._make_mock_settings(yt_configured=False)
 
         result = build_admin_publishers_view_model(
-            state_reader=state_reader, release_store=release_store, settings=settings
+            publisher_statuses=self._make_status_result(
+                state_reader=state_reader,
+                release_store=release_store,
+                settings=settings,
+            )
         )
 
         yt_publisher = next(p for p in result.publishers if p.slug == "youtube")
@@ -346,7 +399,11 @@ class TestBuildAdminPublishersViewModel:
         settings = self._make_mock_settings(yt_configured=False)
 
         result = build_admin_publishers_view_model(
-            state_reader=state_reader, release_store=release_store, settings=settings
+            publisher_statuses=self._make_status_result(
+                state_reader=state_reader,
+                release_store=release_store,
+                settings=settings,
+            )
         )
 
         yt_publisher = next(p for p in result.publishers if p.slug == "youtube")
@@ -359,7 +416,11 @@ class TestBuildAdminPublishersViewModel:
         settings = self._make_mock_settings(yt_configured=True)
 
         result = build_admin_publishers_view_model(
-            state_reader=state_reader, release_store=release_store, settings=settings
+            publisher_statuses=self._make_status_result(
+                state_reader=state_reader,
+                release_store=release_store,
+                settings=settings,
+            )
         )
 
         yt_publisher = next(p for p in result.publishers if p.slug == "youtube")
@@ -372,7 +433,11 @@ class TestBuildAdminPublishersViewModel:
         settings = self._make_mock_settings(yt_configured=True)
 
         result = build_admin_publishers_view_model(
-            state_reader=state_reader, release_store=release_store, settings=settings
+            publisher_statuses=self._make_status_result(
+                state_reader=state_reader,
+                release_store=release_store,
+                settings=settings,
+            )
         )
 
         yt_publisher = next(p for p in result.publishers if p.slug == "youtube")
@@ -386,7 +451,11 @@ class TestBuildAdminPublishersViewModel:
         settings = self._make_mock_settings()
 
         result = build_admin_publishers_view_model(
-            state_reader=state_reader, release_store=release_store, settings=settings
+            publisher_statuses=self._make_status_result(
+                state_reader=state_reader,
+                release_store=release_store,
+                settings=settings,
+            )
         )
 
         yt_publisher = next(p for p in result.publishers if p.slug == "youtube")
@@ -410,7 +479,11 @@ class TestBuildAdminPublishersViewModel:
         settings = self._make_mock_settings(instagram_configured=False)
 
         result = build_admin_publishers_view_model(
-            state_reader=state_reader, release_store=release_store, settings=settings
+            publisher_statuses=self._make_status_result(
+                state_reader=state_reader,
+                release_store=release_store,
+                settings=settings,
+            )
         )
 
         instagram_publisher = next(p for p in result.publishers if p.slug == "instagram")
@@ -433,9 +506,11 @@ class TestBuildAdminPublishersViewModel:
         settings = self._make_mock_settings()
 
         result = build_admin_publishers_view_model(
-            state_reader=state_reader,
-            release_store=release_store,
-            settings=settings,
+            publisher_statuses=self._make_status_result(
+                state_reader=state_reader,
+                release_store=release_store,
+                settings=settings,
+            ),
             check_results={"instagram": check_ok},
         )
 
@@ -459,9 +534,11 @@ class TestBuildAdminPublishersViewModel:
         settings = self._make_mock_settings()
 
         result = build_admin_publishers_view_model(
-            state_reader=state_reader,
-            release_store=release_store,
-            settings=settings,
+            publisher_statuses=self._make_status_result(
+                state_reader=state_reader,
+                release_store=release_store,
+                settings=settings,
+            ),
             check_results={"instagram": check_error},
         )
 
@@ -485,9 +562,11 @@ class TestBuildAdminPublishersViewModel:
         settings = self._make_mock_settings()
 
         result = build_admin_publishers_view_model(
-            state_reader=state_reader,
-            release_store=release_store,
-            settings=settings,
+            publisher_statuses=self._make_status_result(
+                state_reader=state_reader,
+                release_store=release_store,
+                settings=settings,
+            ),
             check_results={"instagram": check_nc},
         )
 
@@ -503,9 +582,11 @@ class TestBuildAdminPublishersViewModel:
         settings = self._make_mock_settings()
 
         result = build_admin_publishers_view_model(
-            state_reader=state_reader,
-            release_store=release_store,
-            settings=settings,
+            publisher_statuses=self._make_status_result(
+                state_reader=state_reader,
+                release_store=release_store,
+                settings=settings,
+            ),
             check_results=None,
         )
 
@@ -526,7 +607,11 @@ class TestBuildAdminPublishersViewModel:
         settings = self._make_mock_settings()
 
         result = build_admin_publishers_view_model(
-            state_reader=state_reader, release_store=release_store, settings=settings
+            publisher_statuses=self._make_status_result(
+                state_reader=state_reader,
+                release_store=release_store,
+                settings=settings,
+            )
         )
 
         yt_publisher = next(p for p in result.publishers if p.slug == "youtube")
@@ -542,7 +627,11 @@ class TestBuildAdminPublishersViewModel:
         settings = self._make_mock_settings()
 
         result = build_admin_publishers_view_model(
-            state_reader=state_reader, release_store=release_store, settings=settings
+            publisher_statuses=self._make_status_result(
+                state_reader=state_reader,
+                release_store=release_store,
+                settings=settings,
+            )
         )
 
         yt_publisher = next(p for p in result.publishers if p.slug == "youtube")
@@ -558,7 +647,11 @@ class TestBuildAdminPublishersViewModel:
         settings = self._make_mock_settings()
 
         result = build_admin_publishers_view_model(
-            state_reader=state_reader, release_store=release_store, settings=settings
+            publisher_statuses=self._make_status_result(
+                state_reader=state_reader,
+                release_store=release_store,
+                settings=settings,
+            )
         )
 
         yt_publisher = next(p for p in result.publishers if p.slug == "youtube")

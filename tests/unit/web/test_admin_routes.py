@@ -3,28 +3,44 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from fastapi.testclient import TestClient
 
+from src.application.get_admin_publishers_use_case import (
+    AdminPublishersStatusResult,
+    AdminPublisherStatus,
+)
 from src.application.get_admin_task_status_use_case import TaskStatusResult
 from src.application.get_operational_metrics_use_case import OperationalMetricsResult
 from src.application.get_setup_page_use_case import GetSetupPageResult
 from src.application.trigger_admin_task_use_case import TriggerAdminTaskRequest, TriggerAdminTaskResult
 from src.config.settings import AppSettings
-from src.domain.models import IntegrationCheckResult, IntegrationCheckStatus, IntegrationPlatform
+from src.domain.models import (
+    HealthCheckItem,
+    IntegrationCheckResult,
+    IntegrationCheckStatus,
+    IntegrationPlatform,
+    SystemHealthSnapshot,
+    TaskLogSnapshot,
+    TikTokAuth,
+)
 from src.web.dependencies import (
+    get_admin_publishers_use_case,
+    get_admin_task_logs_use_case,
+    get_admin_task_runner_resolver,
     get_admin_task_status_use_case,
     get_check_platform_connection_use_case,
     get_operational_metrics_use_case,
-    get_publisher_state_repo,
-    get_release_repo,
     get_setup_page_use_case,
+    get_system_health_use_case,
+    get_toggle_publisher_use_case,
     get_trigger_admin_task_use_case,
 )
 from src.web.main import create_app
-from src.web.state import get_app_version
 
 
 def _login_admin(client: TestClient) -> object:
@@ -39,6 +55,18 @@ def _login_admin(client: TestClient) -> object:
         data={"password": "admin-pass", "csrf_token": csrf_token},
         follow_redirects=False,
     )
+
+
+def _assert_htmx_v4_disable_contract(markup: str, expected_actions: tuple[str, ...]) -> None:
+    assert "hx-disabled-elt" not in markup
+    disabled_controls = [
+        control
+        for control in re.findall(r"<(?:button|input)\b[^>]*>", markup, flags=re.DOTALL)
+        if 'hx-disable="this"' in control
+    ]
+    assert len(disabled_controls) == len(expected_actions)
+    for action in expected_actions:
+        assert any(action in control for control in disabled_controls)
 
 
 @dataclass
@@ -92,8 +120,10 @@ class _TriggerAdminTaskUseCaseStub:
 @dataclass
 class _CheckPlatformConnectionUseCaseStub:
     result: IntegrationCheckResult
+    requests: list[object] = field(default_factory=list)
 
-    async def execute(self, _request: object) -> IntegrationCheckResult:
+    async def execute(self, request: object) -> IntegrationCheckResult:
+        self.requests.append(request)
         return self.result
 
 
@@ -103,6 +133,14 @@ class _OperationalMetricsUseCaseStub:
 
     def execute(self) -> OperationalMetricsResult:
         return self.result
+
+
+@dataclass
+class _SystemHealthUseCaseStub:
+    snapshot: SystemHealthSnapshot
+
+    def execute(self) -> SystemHealthSnapshot:
+        return self.snapshot
 
 
 @dataclass
@@ -117,19 +155,92 @@ class _AdminTaskStatusUseCaseStub:
 
 
 @dataclass
-class _PublisherStateStub:
-    enabled_by_slug: dict[str, bool]
+class _AdminTaskLogsUseCaseStub:
+    def execute(self, method: str) -> TaskLogSnapshot:
+        slot_ids = {
+            "fetch": "task-logs-fetch-data",
+            "daily": "task-logs-daily-vertical",
+            "weekly": "task-logs-weekly-horizontal",
+        }
+        if method not in slot_ids:
+            raise ValueError(f"Invalid task method '{method}'.")
+        return TaskLogSnapshot(
+            method=method,
+            logs_slot_id=slot_ids[method],
+            lines=(),
+            task_complete=False,
+        )
 
-    def is_enabled(self, platform: str) -> bool:
-        return self.enabled_by_slug.get(platform, True)
 
-    def set_enabled(self, platform: str, enabled: bool) -> None:
-        self.enabled_by_slug[platform] = enabled
+@dataclass
+class _TogglePublisherUseCaseStub:
+    enabled: bool = False
+    slugs: list[str] = field(default_factory=list)
+
+    def execute(self, slug: str) -> bool:
+        self.slugs.append(slug)
+        return self.enabled
 
 
-class _ReleaseRepoStub:
-    def get_latest_release(self, *, platform: str, release_kind: str):
-        _ = platform, release_kind
+@dataclass
+class _AdminPublishersUseCaseStub:
+    result: AdminPublishersStatusResult
+
+    def execute(self) -> AdminPublishersStatusResult:
+        return self.result
+
+
+def _build_admin_publishers_status(enabled_by_slug: dict[str, bool] | None = None) -> AdminPublishersStatusResult:
+    enabled = enabled_by_slug or {}
+    return AdminPublishersStatusResult(
+        publishers=(
+            AdminPublisherStatus(
+                slug="youtube",
+                name="YouTube",
+                icon_class="fab fa-youtube",
+                enabled=enabled.get("youtube", False),
+                oauth_configured=False,
+                latest_publish_timestamp=None,
+            ),
+            AdminPublisherStatus(
+                slug="tiktok",
+                name="TikTok",
+                icon_class="fab fa-tiktok",
+                enabled=enabled.get("tiktok", False),
+                oauth_configured=False,
+                latest_publish_timestamp=None,
+            ),
+            AdminPublisherStatus(
+                slug="instagram",
+                name="Instagram",
+                icon_class="fab fa-instagram",
+                enabled=enabled.get("instagram", False),
+                oauth_configured=True,
+                latest_publish_timestamp=None,
+            ),
+        )
+    )
+
+
+class _AdminTaskRunnerResolverStub:
+    def __init__(self, result: bool = True) -> None:
+        self.result = result
+        self.resolve_requests: list[tuple[str, bool, str | None]] = []
+        self.run_count = 0
+
+    def resolve(
+        self,
+        method: str,
+        force: bool,
+        normalized_publisher: str | None,
+    ) -> Callable[[], Awaitable[bool]]:
+        self.resolve_requests.append((method, force, normalized_publisher))
+
+        async def _run() -> bool:
+            self.run_count += 1
+            return self.result
+
+        return _run
 
 
 def _build_setup_result() -> GetSetupPageResult:
@@ -203,6 +314,21 @@ def test_admin_login_accepts_admin_password_env_var(monkeypatch) -> None:
     monkeypatch.setenv("TOP_MUSIC_ADMIN_PASSWORD", "admin-pass")
     app = create_app(AppSettings(yt_search_region_code="ES", app_secret_key="session-secret"))
     app.dependency_overrides[get_setup_page_use_case] = lambda: _SetupPageUseCaseStub(_build_setup_result())
+    app.dependency_overrides[get_admin_publishers_use_case] = lambda: _AdminPublishersUseCaseStub(
+        _build_admin_publishers_status()
+    )
+    app.dependency_overrides[get_system_health_use_case] = lambda: _SystemHealthUseCaseStub(
+        SystemHealthSnapshot(
+            status="healthy",
+            version="1.2.3",
+            checks={
+                "ffmpeg": HealthCheckItem(name="ffmpeg", status="ok", message="available"),
+                "templates": HealthCheckItem(name="templates", status="ok", message="present"),
+                "database": HealthCheckItem(name="database", status="ok", message="accessible"),
+                "timeseries": HealthCheckItem(name="timeseries", status="ok", message="fresh"),
+            },
+        )
+    )
 
     with TestClient(app) as client:
         login_response = _login_admin(client)
@@ -216,9 +342,8 @@ def test_admin_login_accepts_admin_password_env_var(monkeypatch) -> None:
     assert login_response.headers["location"] == "/admin"
     assert dashboard_response.status_code == 200
     assert "Data Connectors" in dashboard_response.text
-    # Version is now loaded via HTMX from /admin/health/status
     assert health_response.status_code == 200
-    assert f"v{get_app_version()}" in health_response.text
+    assert "v1.2.3" in health_response.text
 
 
 def test_admin_login_rejects_invalid_csrf(monkeypatch) -> None:
@@ -258,18 +383,43 @@ def test_admin_logout_revokes_captured_session(monkeypatch) -> None:
     assert replay_response.headers["location"] == "/admin/login"
 
 
-def test_admin_mutation_rejects_invalid_csrf(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("path", "target_id"),
+    [
+        ("/admin/tasks/fetch/trigger", "tasks-feedback"),
+        ("/admin/connections/instagram/check", "platform-card-instagram"),
+        ("/admin/publishers/instagram/toggle", "publisher-card-instagram"),
+        ("/admin/publishers/instagram/check-auth", "publisher-card-instagram"),
+    ],
+)
+def test_admin_mutation_rejects_invalid_csrf(monkeypatch, path: str, target_id: str) -> None:
     monkeypatch.setenv("TOP_MUSIC_ADMIN_PASSWORD", "admin-pass")
     app = create_app(AppSettings(yt_search_region_code="ES", app_secret_key="session-secret"))
+    resolver = _AdminTaskRunnerResolverStub()
+    check_use_case = _CheckPlatformConnectionUseCaseStub(_build_check_result())
+    app.dependency_overrides[get_admin_task_runner_resolver] = lambda: resolver
+    app.dependency_overrides[get_admin_publishers_use_case] = lambda: _AdminPublishersUseCaseStub(
+        _build_admin_publishers_status(enabled_by_slug={"instagram": True})
+    )
+    app.dependency_overrides[get_setup_page_use_case] = lambda: _SetupPageUseCaseStub(_build_setup_result())
+    app.dependency_overrides[get_check_platform_connection_use_case] = lambda: check_use_case
 
     with TestClient(app) as client:
         login_response = _login_admin(client)
         client.headers["X-CSRF-Token"] = "invalid"
-        response = client.post("/admin/tasks/fetch/trigger")
+        response = client.post(path)
+
+    app.dependency_overrides.clear()
 
     assert login_response.status_code == 303
     assert response.status_code == 403
+    assert f'id="{target_id}"' in response.text
+    assert 'role="alert"' in response.text
+    assert 'aria-live="assertive"' in response.text
     assert "Invalid CSRF token" in response.text
+    assert resolver.resolve_requests == []
+    assert resolver.run_count == 0
+    assert check_use_case.requests == []
 
 
 def test_admin_status_requires_authenticated_session() -> None:
@@ -340,6 +490,38 @@ def test_admin_status_returns_partial_when_authenticated(monkeypatch) -> None:
     assert "YouTube" in status_response.text
 
 
+def test_admin_tiktok_connected_card_without_auth_url_has_no_reauth(monkeypatch) -> None:
+    monkeypatch.setenv("TOP_MUSIC_ADMIN_PASSWORD", "admin-pass")
+    app = create_app(
+        AppSettings(
+            yt_search_region_code="ES",
+            app_secret_key="session-secret",
+            tiktok_user_openid="tt-openid",
+        )
+    )
+    setup_result = GetSetupPageResult(
+        yt_authentication_url="https://yt.example/auth",
+        yt_credentials=None,
+        tiktok_authentication_url=None,
+        tiktok_credentials=TikTokAuth(client_id="tt-session"),
+        is_completed=True,
+    )
+    app.dependency_overrides[get_setup_page_use_case] = lambda: _SetupPageUseCaseStub(setup_result)
+
+    with TestClient(app) as client:
+        login_response = _login_admin(client)
+        status_response = client.get("/admin/connections/status")
+
+    app.dependency_overrides.clear()
+
+    assert login_response.status_code == 303
+    assert status_response.status_code == 200
+    assert 'id="platform-card-tiktok"' in status_response.text
+    assert "CONNECTED" in status_response.text
+    assert "Re-auth" not in status_response.text
+    assert 'href="#"' not in status_response.text
+
+
 def test_admin_connection_check_returns_single_card_partial(monkeypatch) -> None:
     monkeypatch.setenv("TOP_MUSIC_ADMIN_PASSWORD", "admin-pass")
     app = create_app(AppSettings(yt_search_region_code="ES", app_secret_key="session-secret"))
@@ -350,32 +532,55 @@ def test_admin_connection_check_returns_single_card_partial(monkeypatch) -> None
 
     with TestClient(app) as client:
         login_response = _login_admin(client)
-        check_response = client.post("/admin/connections/instagram/check")
+        check_response = client.post("/admin/connections/INSTAGRAM/check")
 
     app.dependency_overrides.clear()
 
     assert login_response.status_code == 303
     assert check_response.status_code == 200
     assert "platform-card-instagram" in check_response.text
-    assert 'hx-disabled-elt="this"' in check_response.text
+    _assert_htmx_v4_disable_contract(
+        check_response.text,
+        ('hx-post="/admin/connections/instagram/check"',),
+    )
     assert "VERIFIED" in check_response.text
     assert "Instagram session verified." in check_response.text
     rendered_label = next(label for label in ("Check publish", "Check connection") if label in check_response.text)
     assert check_response.text.rindex(rendered_label) < check_response.text.index("platform-card__check-spinner")
 
 
+def test_admin_connection_check_normalizes_uppercase_slug(monkeypatch) -> None:
+    monkeypatch.setenv("TOP_MUSIC_ADMIN_PASSWORD", "admin-pass")
+    app = create_app(AppSettings(yt_search_region_code="ES", app_secret_key="session-secret"))
+    check_use_case = _CheckPlatformConnectionUseCaseStub(_build_check_result())
+    app.dependency_overrides[get_setup_page_use_case] = lambda: _SetupPageUseCaseStub(_build_setup_result())
+    app.dependency_overrides[get_check_platform_connection_use_case] = lambda: check_use_case
+
+    with TestClient(app) as client:
+        login_response = _login_admin(client)
+        response = client.post("/admin/connections/INSTAGRAM/check")
+
+    app.dependency_overrides.clear()
+
+    assert login_response.status_code == 303
+    assert response.status_code == 200
+    assert 'id="platform-card-instagram"' in response.text
+    assert len(check_use_case.requests) == 1
+
+
 def test_admin_publisher_toggle_returns_single_publisher_card_fragment(monkeypatch) -> None:
     monkeypatch.setenv("TOP_MUSIC_ADMIN_PASSWORD", "admin-pass")
     app = create_app(AppSettings(yt_search_region_code="ES", app_secret_key="session-secret"))
-    publisher_state = _PublisherStateStub(
-        enabled_by_slug={
-            "youtube": True,
-            "tiktok": True,
-            "instagram": True,
-        }
+    app.dependency_overrides[get_toggle_publisher_use_case] = lambda: _TogglePublisherUseCaseStub(enabled=False)
+    app.dependency_overrides[get_admin_publishers_use_case] = lambda: _AdminPublishersUseCaseStub(
+        _build_admin_publishers_status(
+            enabled_by_slug={
+                "youtube": True,
+                "tiktok": True,
+                "instagram": False,
+            }
+        )
     )
-    app.dependency_overrides[get_publisher_state_repo] = lambda: publisher_state
-    app.dependency_overrides[get_release_repo] = lambda: _ReleaseRepoStub()
 
     with TestClient(app) as client:
         login_response = _login_admin(client)
@@ -388,6 +593,34 @@ def test_admin_publisher_toggle_returns_single_publisher_card_fragment(monkeypat
     assert "publisher-card-instagram" in toggle_response.text
     assert "publishers-grid" not in toggle_response.text
     assert "publisher-card-tiktok" not in toggle_response.text
+    _assert_htmx_v4_disable_contract(
+        toggle_response.text,
+        (
+            'hx-post="/admin/publishers/instagram/check-auth"',
+            'hx-post="/admin/publishers/instagram/toggle"',
+        ),
+    )
+
+
+def test_admin_publisher_toggle_normalizes_uppercase_slug(monkeypatch) -> None:
+    monkeypatch.setenv("TOP_MUSIC_ADMIN_PASSWORD", "admin-pass")
+    app = create_app(AppSettings(yt_search_region_code="ES", app_secret_key="session-secret"))
+    toggle_use_case = _TogglePublisherUseCaseStub(enabled=True)
+    app.dependency_overrides[get_toggle_publisher_use_case] = lambda: toggle_use_case
+    app.dependency_overrides[get_admin_publishers_use_case] = lambda: _AdminPublishersUseCaseStub(
+        _build_admin_publishers_status(enabled_by_slug={"tiktok": True})
+    )
+
+    with TestClient(app) as client:
+        login_response = _login_admin(client)
+        response = client.post("/admin/publishers/TIKTOK/toggle")
+
+    app.dependency_overrides.clear()
+
+    assert login_response.status_code == 303
+    assert response.status_code == 200
+    assert 'id="publisher-card-tiktok"' in response.text
+    assert toggle_use_case.slugs == ["tiktok"]
 
 
 def test_admin_publisher_toggle_requires_authenticated_session() -> None:
@@ -402,14 +635,15 @@ def test_admin_publisher_toggle_requires_authenticated_session() -> None:
 def test_admin_publishers_status_shows_instagram_check_auth_button(monkeypatch) -> None:
     monkeypatch.setenv("TOP_MUSIC_ADMIN_PASSWORD", "admin-pass")
     app = create_app(AppSettings(yt_search_region_code="ES", app_secret_key="session-secret"))
-    app.dependency_overrides[get_publisher_state_repo] = lambda: _PublisherStateStub(
-        enabled_by_slug={
-            "youtube": True,
-            "tiktok": True,
-            "instagram": True,
-        }
+    app.dependency_overrides[get_admin_publishers_use_case] = lambda: _AdminPublishersUseCaseStub(
+        _build_admin_publishers_status(
+            enabled_by_slug={
+                "youtube": True,
+                "tiktok": True,
+                "instagram": True,
+            }
+        )
     )
-    app.dependency_overrides[get_release_repo] = lambda: _ReleaseRepoStub()
 
     with TestClient(app) as client:
         login_response = _login_admin(client)
@@ -426,21 +660,21 @@ def test_admin_publishers_status_shows_instagram_check_auth_button(monkeypatch) 
 def test_admin_publisher_check_auth_returns_single_card_fragment(monkeypatch) -> None:
     monkeypatch.setenv("TOP_MUSIC_ADMIN_PASSWORD", "admin-pass")
     app = create_app(AppSettings(yt_search_region_code="ES", app_secret_key="session-secret"))
-    app.dependency_overrides[get_publisher_state_repo] = lambda: _PublisherStateStub(
-        enabled_by_slug={
-            "youtube": True,
-            "tiktok": True,
-            "instagram": True,
-        }
+    app.dependency_overrides[get_admin_publishers_use_case] = lambda: _AdminPublishersUseCaseStub(
+        _build_admin_publishers_status(
+            enabled_by_slug={
+                "youtube": True,
+                "tiktok": True,
+                "instagram": True,
+            }
+        )
     )
-    app.dependency_overrides[get_release_repo] = lambda: _ReleaseRepoStub()
-    app.dependency_overrides[get_check_platform_connection_use_case] = lambda: _CheckPlatformConnectionUseCaseStub(
-        _build_instagram_verified_check_result()
-    )
+    check_use_case = _CheckPlatformConnectionUseCaseStub(_build_instagram_verified_check_result())
+    app.dependency_overrides[get_check_platform_connection_use_case] = lambda: check_use_case
 
     with TestClient(app) as client:
         login_response = _login_admin(client)
-        response = client.post("/admin/publishers/instagram/check-auth")
+        response = client.post("/admin/publishers/INSTAGRAM/check-auth")
 
     app.dependency_overrides.clear()
 
@@ -451,13 +685,15 @@ def test_admin_publisher_check_auth_returns_single_card_fragment(monkeypatch) ->
     assert "VERIFIED" in response.text
     assert "Instagram session verified." in response.text
     assert "publisher-card-youtube" not in response.text
+    assert len(check_use_case.requests) == 1
 
 
 def test_admin_publisher_toggle_returns_404_for_invalid_slug(monkeypatch) -> None:
     monkeypatch.setenv("TOP_MUSIC_ADMIN_PASSWORD", "admin-pass")
     app = create_app(AppSettings(yt_search_region_code="ES", app_secret_key="session-secret"))
-    app.dependency_overrides[get_publisher_state_repo] = lambda: _PublisherStateStub(enabled_by_slug={})
-    app.dependency_overrides[get_release_repo] = lambda: _ReleaseRepoStub()
+    app.dependency_overrides[get_admin_publishers_use_case] = lambda: _AdminPublishersUseCaseStub(
+        _build_admin_publishers_status()
+    )
 
     with TestClient(app) as client:
         login_response = _login_admin(client)
@@ -467,6 +703,28 @@ def test_admin_publisher_toggle_returns_404_for_invalid_slug(monkeypatch) -> Non
 
     assert login_response.status_code == 303
     assert response.status_code == 404
+    assert 'id="publisher-card-not-a-slug"' in response.text
+    assert 'role="alert"' in response.text
+
+
+def test_admin_connection_check_returns_visible_error_for_invalid_platform(monkeypatch) -> None:
+    monkeypatch.setenv("TOP_MUSIC_ADMIN_PASSWORD", "admin-pass")
+    app = create_app(AppSettings(yt_search_region_code="ES", app_secret_key="session-secret"))
+    check_use_case = _CheckPlatformConnectionUseCaseStub(_build_check_result())
+    app.dependency_overrides[get_setup_page_use_case] = lambda: _SetupPageUseCaseStub(_build_setup_result())
+    app.dependency_overrides[get_check_platform_connection_use_case] = lambda: check_use_case
+
+    with TestClient(app) as client:
+        login_response = _login_admin(client)
+        response = client.post("/admin/connections/not-a-platform/check")
+
+    app.dependency_overrides.clear()
+
+    assert login_response.status_code == 303
+    assert response.status_code == 404
+    assert 'id="platform-card-not-a-platform"' in response.text
+    assert 'role="alert"' in response.text
+    assert check_use_case.requests == []
 
 
 def test_admin_health_status_returns_partial(monkeypatch) -> None:
@@ -481,6 +739,36 @@ def test_admin_health_status_returns_partial(monkeypatch) -> None:
     assert health_response.status_code == 200
     assert "health-checks" in health_response.text
     assert "Database accessible" in health_response.text
+
+
+def test_admin_health_status_renders_timeseries_warning(monkeypatch) -> None:
+    monkeypatch.setenv("TOP_MUSIC_ADMIN_PASSWORD", "admin-pass")
+    app = create_app(AppSettings(yt_search_region_code="ES", app_secret_key="session-secret"))
+    app.dependency_overrides[get_system_health_use_case] = lambda: _SystemHealthUseCaseStub(
+        SystemHealthSnapshot(
+            status="healthy",
+            version="1.2.3",
+            checks={
+                "timeseries": HealthCheckItem(
+                    name="timeseries",
+                    status="warning",
+                    message="No timeseries data recorded",
+                )
+            },
+        )
+    )
+
+    with TestClient(app) as client:
+        login_response = _login_admin(client)
+        health_response = client.get("/admin/health/status")
+
+    app.dependency_overrides.clear()
+
+    assert login_response.status_code == 303
+    assert health_response.status_code == 200
+    assert 'n-status__dot--na"' in health_response.text
+    assert 'n-status__label--na">WARNING</span>' in health_response.text
+    assert "ERROR" not in health_response.text
 
 
 def test_admin_metrics_status_requires_authenticated_session() -> None:
@@ -576,8 +864,9 @@ def test_admin_dashboard_renders_metrics_section(monkeypatch) -> None:
             processing_errors=0,
         )
     )
-    app.dependency_overrides[get_publisher_state_repo] = lambda: _PublisherStateStub(enabled_by_slug={})
-    app.dependency_overrides[get_release_repo] = lambda: _ReleaseRepoStub()
+    app.dependency_overrides[get_admin_publishers_use_case] = lambda: _AdminPublishersUseCaseStub(
+        _build_admin_publishers_status()
+    )
 
     with TestClient(app) as client:
         login_response = _login_admin(client)
@@ -593,6 +882,13 @@ def test_admin_dashboard_renders_metrics_section(monkeypatch) -> None:
     assert 'id="connectors-grid"' in dashboard_response.text
     assert 'id="publishers-grid"' in dashboard_response.text
     assert 'id="health-checks"' in dashboard_response.text
+    assert (
+        '<script src="https://cdn.jsdelivr.net/npm/htmx.org@4.0.2" '
+        'integrity="sha384-6NzMyCdh08UZ4b4M17SJJKQLdDijx4z2IqqKLKD0Q/PzCFQLpFuk3konY0WgqbTy" '
+        'crossorigin="anonymous"></script>' in dashboard_response.text
+    )
+    assert "htmx.org@2.0.10" not in dashboard_response.text
+    assert "hx-disabled-elt" not in dashboard_response.text
 
 
 def test_admin_task_trigger_requires_authenticated_session() -> None:
@@ -623,16 +919,11 @@ def test_admin_task_trigger_returns_400_for_invalid_method(monkeypatch) -> None:
 
 
 def test_admin_task_trigger_returns_feedback_fragment_when_authenticated(monkeypatch) -> None:
-    from src.entrypoints import fetch_data
-
-    async def _fake_fetch_main_async(*, force_fetch: bool = False) -> bool:
-        del force_fetch
-        return True
-
     monkeypatch.setenv("TOP_MUSIC_ADMIN_PASSWORD", "admin-pass")
-    monkeypatch.setattr(fetch_data, "main_async", _fake_fetch_main_async)
     app = create_app(AppSettings(yt_search_region_code="ES", app_secret_key="session-secret"))
+    resolver = _AdminTaskRunnerResolverStub()
     app.dependency_overrides[get_setup_page_use_case] = lambda: _SetupPageUseCaseStub(_build_setup_result())
+    app.dependency_overrides[get_admin_task_runner_resolver] = lambda: resolver
 
     with TestClient(app) as client:
         login_response = _login_admin(client)
@@ -645,20 +936,16 @@ def test_admin_task_trigger_returns_feedback_fragment_when_authenticated(monkeyp
     assert 'id="tasks-feedback"' in response.text
     assert "Requested:" in response.text
     assert "Task &#39;fetch&#39; scheduled. Background execution will begin shortly." in response.text
+    assert resolver.resolve_requests == [("fetch", False, None)]
+    assert resolver.run_count == 1
 
 
 def test_admin_task_trigger_records_failed_when_execution_lock_is_busy(monkeypatch) -> None:
-    from src.entrypoints import fetch_data
-
-    async def _busy_fetch_main_async(*, force_fetch: bool = False) -> bool:
-        del force_fetch
-        return False
-
     monkeypatch.setenv("TOP_MUSIC_ADMIN_PASSWORD", "admin-pass")
-    monkeypatch.setattr(fetch_data, "main_async", _busy_fetch_main_async)
     app = create_app(AppSettings(yt_search_region_code="ES", app_secret_key="session-secret"))
     trigger_stub = _TriggerAdminTaskUseCaseStub(completed_methods=[], failed_methods=[])
     app.dependency_overrides[get_trigger_admin_task_use_case] = lambda: trigger_stub
+    app.dependency_overrides[get_admin_task_runner_resolver] = lambda: _AdminTaskRunnerResolverStub(result=False)
 
     with TestClient(app) as client:
         login_response = _login_admin(client)
@@ -673,18 +960,11 @@ def test_admin_task_trigger_records_failed_when_execution_lock_is_busy(monkeypat
 
 
 def test_admin_task_trigger_force_fetch_query_param(monkeypatch) -> None:
-    from src.entrypoints import fetch_data
-
-    received_force: list[bool] = []
-
-    async def _fake_fetch_main_async(*, force_fetch: bool = False) -> bool:
-        received_force.append(force_fetch)
-        return True
-
     monkeypatch.setenv("TOP_MUSIC_ADMIN_PASSWORD", "admin-pass")
-    monkeypatch.setattr(fetch_data, "main_async", _fake_fetch_main_async)
     app = create_app(AppSettings(yt_search_region_code="ES", app_secret_key="session-secret"))
+    resolver = _AdminTaskRunnerResolverStub()
     app.dependency_overrides[get_setup_page_use_case] = lambda: _SetupPageUseCaseStub(_build_setup_result())
+    app.dependency_overrides[get_admin_task_runner_resolver] = lambda: resolver
 
     with TestClient(app) as client:
         login_response = _login_admin(client)
@@ -694,7 +974,7 @@ def test_admin_task_trigger_force_fetch_query_param(monkeypatch) -> None:
 
     assert login_response.status_code == 303
     assert response.status_code == 200
-    assert received_force == [True]
+    assert resolver.resolve_requests == [("fetch", True, None)]
 
 
 def test_admin_connection_check_instagram_not_configured_aligns_card_state(monkeypatch) -> None:
@@ -737,8 +1017,12 @@ def test_admin_tasks_status_shows_running_indicator(monkeypatch) -> None:
             fetch_last_timestamp=None,
             daily_last_timestamp=None,
             weekly_last_timestamp=None,
-            latest_status_by_method={"fetch": "queued"},
-            running_methods={"fetch"},
+            latest_status_by_method={
+                "fetch": "queued",
+                "daily": "queued",
+                "weekly": "queued",
+            },
+            running_methods={"fetch", "daily", "weekly"},
         )
     )
 
@@ -752,7 +1036,26 @@ def test_admin_tasks_status_shows_running_indicator(monkeypatch) -> None:
     assert response.status_code == 200
     assert "Running" in response.text
     assert "Task running" in response.text
-    assert response.text.count('hx-disabled-elt="this"') >= 1
+    _assert_htmx_v4_disable_contract(
+        response.text,
+        (
+            'hx-post="/admin/tasks/fetch/trigger?force=true"',
+            'hx-post="/admin/tasks/daily/trigger"',
+            'hx-post="/admin/tasks/daily/trigger?publisher=instagram"',
+            'hx-post="/admin/tasks/weekly/trigger"',
+            'hx-get="/admin/verify"',
+        ),
+    )
+    for method, target in (
+        ("fetch", "task-logs-fetch-data"),
+        ("daily", "task-logs-daily-vertical"),
+        ("weekly", "task-logs-weekly-horizontal"),
+    ):
+        assert re.search(
+            rf'hx-get="/admin/tasks/logs/{method}".*?hx-target="#{target}".*?hx-swap="outerHTML"',
+            response.text,
+            flags=re.DOTALL,
+        )
 
 
 def test_admin_task_logs_requires_authenticated_session() -> None:
@@ -776,19 +1079,42 @@ def test_admin_task_logs_returns_404_for_invalid_method(monkeypatch) -> None:
     assert response.status_code == 404
 
 
-def test_admin_task_trigger_daily_with_publisher_filter(monkeypatch) -> None:
-    from src.entrypoints import publish_vertical
-
-    received_targets: list[tuple[str, ...] | None] = []
-
-    async def _fake_publish_vertical_main_async(*, target_publishers: tuple[str, ...] | None = None) -> bool:
-        received_targets.append(target_publishers)
-        return True
-
+@pytest.mark.parametrize(
+    ("method", "slot_id"),
+    [
+        ("fetch", "task-logs-fetch-data"),
+        ("daily", "task-logs-daily-vertical"),
+        ("weekly", "task-logs-weekly-horizontal"),
+    ],
+)
+def test_admin_task_logs_keep_stable_swap_target(
+    monkeypatch,
+    method: str,
+    slot_id: str,
+) -> None:
     monkeypatch.setenv("TOP_MUSIC_ADMIN_PASSWORD", "admin-pass")
-    monkeypatch.setattr(publish_vertical, "main_async", _fake_publish_vertical_main_async)
     app = create_app(AppSettings(yt_search_region_code="ES", app_secret_key="session-secret"))
+    app.dependency_overrides[get_admin_task_logs_use_case] = lambda: _AdminTaskLogsUseCaseStub()
+
+    with TestClient(app) as client:
+        login_response = _login_admin(client)
+        response = client.get(f"/admin/tasks/logs/{method}")
+
+    app.dependency_overrides.clear()
+
+    assert login_response.status_code == 303
+    assert response.status_code == 200
+    assert f'id="{slot_id}"' in response.text
+    assert f'hx-target="#{slot_id}"' in response.text
+    assert 'hx-swap="outerHTML"' in response.text
+
+
+def test_admin_task_trigger_daily_with_publisher_filter(monkeypatch) -> None:
+    monkeypatch.setenv("TOP_MUSIC_ADMIN_PASSWORD", "admin-pass")
+    app = create_app(AppSettings(yt_search_region_code="ES", app_secret_key="session-secret"))
+    resolver = _AdminTaskRunnerResolverStub()
     app.dependency_overrides[get_setup_page_use_case] = lambda: _SetupPageUseCaseStub(_build_setup_result())
+    app.dependency_overrides[get_admin_task_runner_resolver] = lambda: resolver
 
     with TestClient(app) as client:
         login_response = _login_admin(client)
@@ -798,7 +1124,18 @@ def test_admin_task_trigger_daily_with_publisher_filter(monkeypatch) -> None:
 
     assert login_response.status_code == 303
     assert response.status_code == 200
-    assert received_targets == [("instagram",)]
+    assert resolver.resolve_requests == [("daily", False, "instagram")]
+    assert resolver.run_count == 1
+
+
+def test_admin_route_uses_injected_task_runner_resolver() -> None:
+    from inspect import getsource
+
+    from src.web.routes import admin as admin_routes
+
+    source = getsource(admin_routes)
+    assert "src.entrypoints" not in source
+    assert "_resolve_task_runner" not in source
 
 
 def test_admin_task_trigger_daily_rejects_invalid_publisher(monkeypatch) -> None:

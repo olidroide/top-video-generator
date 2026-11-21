@@ -43,6 +43,12 @@ def test_index_renders_page_with_video_list() -> None:
     assert "A Sample Song" in response.text
     assert "Channel A" in response.text
     assert "🇪🇸 🔝 VIDEO GENERATOR" in response.text
+    assert (
+        '<script src="https://cdn.jsdelivr.net/npm/htmx.org@4.0.2" '
+        'integrity="sha384-6NzMyCdh08UZ4b4M17SJJKQLdDijx4z2IqqKLKD0Q/PzCFQLpFuk3konY0WgqbTy" '
+        'crossorigin="anonymous"></script>' in response.text
+    )
+    assert "htmx.org@2.0.10" not in response.text
 
 
 def test_index_uses_globe_when_region_code_is_invalid() -> None:
