@@ -9,7 +9,7 @@ services:
         - "UID=${UID:-1000}"
         - "GID=${GID:-1000}"
     env_file:
-      - path: ./.env
+      - path: ${TOP_VIDEO_GENERATOR_ENV_FILE:-./.env}
         required: true
-      - path: ./.env.local
+      - path: ${TOP_VIDEO_GENERATOR_ENV_LOCAL_FILE:-./.env.local}
         required: false

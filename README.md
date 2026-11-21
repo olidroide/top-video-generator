@@ -291,7 +291,10 @@ The commands below also assume you are in the repository root.
 ```bash
 # 1) Prepare local config and secrets
 cp .env.example .env
-mkdir -p prod/videos prod/logs secrets
+mkdir -p db logs videos secrets
+sudo chown -R 1000:1000 db logs videos
+chmod 0755 db logs videos
+chmod 0700 secrets
 
 # 2) Fill .env and place secrets under ./secrets
 #    - ./secrets/yt_client_secret.json
@@ -306,6 +309,29 @@ docker compose up -d web scheduler
 # Run a specific step manually
 docker compose run --rm -e "STEP=fetch_data" top-video-generator
 ```
+
+For a production host that keeps configuration outside the checkout, set absolute
+host paths and pass the real environment file explicitly:
+
+```bash
+docker compose \
+  --env-file /home/apus/external/top-video-generator/.env \
+  -f /top-video-generator/docker-compose.yml \
+  pull
+
+docker compose \
+  --env-file /home/apus/external/top-video-generator/.env \
+  -f /top-video-generator/docker-compose.yml \
+  up -d web scheduler
+```
+
+The external environment file must define
+`TOP_VIDEO_GENERATOR_DB_HOST_PATH`, `TOP_VIDEO_GENERATOR_VIDEOS_HOST_PATH`,
+`TOP_VIDEO_GENERATOR_LOGS_HOST_PATH`, `TOP_VIDEO_GENERATOR_SECRETS_HOST_PATH`,
+and `TOP_VIDEO_GENERATOR_ENV_FILE` when the Compose file's own `.env` would not
+point to the external file. Host bind directories must exist before Compose
+starts and must be owned by UID/GID `1000:1000` for the container's `app`
+user. Compose refuses to create missing bind sources automatically.
 
 The default production topology now runs two services from the same image:
 

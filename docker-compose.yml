@@ -4,17 +4,37 @@ x-top-video-generator-common: &top-video-generator-common
   init: true
   restart: unless-stopped
   stop_grace_period: 90s
+  user: "${UID:-1000}:${GID:-1000}"
   env_file:
-    - path: ./.env
+    - path: ${TOP_VIDEO_GENERATOR_ENV_FILE:-./.env}
       required: true
-    - path: ./.env.local
+    - path: ${TOP_VIDEO_GENERATOR_ENV_LOCAL_FILE:-./.env.local}
       required: false
   volumes:
-    - ./db:/app/db
-    - ./videos:/app/videos
-    - ./logs:/app/logs
-    - ./secrets:/app/secrets:ro
-    - runtime-state:/app/run
+    - type: bind
+      source: ${TOP_VIDEO_GENERATOR_DB_HOST_PATH:-./db}
+      target: /app/db
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ${TOP_VIDEO_GENERATOR_VIDEOS_HOST_PATH:-./videos}
+      target: /app/videos
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ${TOP_VIDEO_GENERATOR_LOGS_HOST_PATH:-./logs}
+      target: /app/logs
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ${TOP_VIDEO_GENERATOR_SECRETS_HOST_PATH:-./secrets}
+      target: /app/secrets
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: volume
+      source: runtime-state
+      target: /app/run
 
 volumes:
   runtime-state:

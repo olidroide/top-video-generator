@@ -109,8 +109,8 @@ ARG UID=1000
 ARG GID=1000
 RUN groupadd -g "${GID}" app && \
     useradd --create-home --no-log-init -u "${UID}" -g "${GID}" app && \
-    mkdir -p /app/run && \
-    chown app:app /app/run /ms-playwright
+    mkdir -p /app/db /app/logs /app/videos /app/secrets /app/run && \
+    chown app:app /app/db /app/logs /app/videos /app/secrets /app/run /ms-playwright
 
 # Copy application files
 COPY ./src /app/src
