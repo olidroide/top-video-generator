@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+from unittest.mock import AsyncMock, MagicMock
+
 import pytest
 
 from src.config.settings import AppSettings, Environment
+from src.entrypoints import publish_video
 from src.entrypoints.publish_video import _run_weekly_publish_job
 
 
@@ -55,6 +58,19 @@ async def test_weekly_publish_returns_early_when_already_published(monkeypatch: 
     monkeypatch.setattr("src.entrypoints.publish_video.VideoRepository", _VideoRepositoryStub)
     monkeypatch.setattr("src.entrypoints.publish_video.WeeklyHorizontalPublishUseCase", _WeeklyUseCaseStub)
 
-    await _run_weekly_publish_job(AppSettings(env=Environment.DEVELOPMENT, yt_search_region_code="ES"))
+    result = await _run_weekly_publish_job(AppSettings(env=Environment.DEVELOPMENT, yt_search_region_code="ES"))
 
     assert execute_called
+    assert result is True
+
+
+@pytest.mark.asyncio
+async def test_main_async_returns_weekly_result(monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = AppSettings(env=Environment.DEVELOPMENT, yt_search_region_code="ES")
+    lock = MagicMock()
+    lock.__enter__.return_value.acquired = True
+    monkeypatch.setattr(publish_video, "get_app_settings", lambda: settings)
+    monkeypatch.setattr(publish_video, "FileExecutionLock", lambda *_args: lock)
+    monkeypatch.setattr(publish_video, "_run_weekly_publish_job", AsyncMock(return_value=False))
+
+    assert await publish_video.main_async() is False

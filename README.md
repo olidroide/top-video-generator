@@ -298,7 +298,6 @@ chmod 0700 secrets
 
 # 2) Fill .env and place secrets under ./secrets
 #    - ./secrets/yt_client_secret.json
-#    - ./secrets/instagram_session.json (optional if Instagram is disabled)
 #
 # Optional: create .env.local if you want an extra untracked override layer.
 
@@ -337,6 +336,11 @@ The default production topology now runs two services from the same image:
 
 - `web`: FastAPI application on port `8080`
 - `scheduler`: internal 24/7 scheduler that runs `fetch_data`, `vertical_publish`, and `weekly_publish`
+
+The `secrets` bind mount is read-only. The live Instagram session is written to
+`/app/run/instagram_session.json`, backed by the `runtime-state` named volume.
+A legacy `secrets/instagram_session.json` is used only as a seed when no runtime
+session is available and is automatically migrated to the named volume.
 
 The tracked `.env.example` file is now the single template for both local runs and Docker Compose. Put real secrets in `.env`, and use `.env.local` only as an optional untracked override.
 

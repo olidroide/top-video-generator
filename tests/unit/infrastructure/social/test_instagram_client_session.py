@@ -6,6 +6,8 @@ from unittest.mock import MagicMock, patch
 from src.config.settings import AppSettings, Environment
 from src.infrastructure.social.instagram_client import (
     _load_session,
+    _load_session_with_fallback,
+    _resolve_session_paths,
     _try_auth_with_password,
     _try_auth_with_session,
 )
@@ -50,6 +52,37 @@ class TestSessionLoading:
         result = _load_session(fake_client, session_file)
 
         assert result is None
+
+    def test_secrets_path_resolves_legacy_session_to_runtime(self) -> None:
+        runtime, legacy = _resolve_session_paths("secrets/instagram_session.json")
+
+        assert runtime == Path("run/instagram_session.json")
+        assert legacy == Path("secrets/instagram_session.json")
+
+    def test_custom_absolute_secrets_path_is_preserved(self) -> None:
+        configured = "/srv/app/secrets/instagram_session.json"
+
+        runtime, legacy = _resolve_session_paths(configured)
+
+        assert runtime == Path(configured)
+        assert legacy is None
+
+    def test_legacy_session_is_migrated_to_runtime(self, tmp_path) -> None:
+        runtime = tmp_path / "run" / "instagram_session.json"
+        legacy = tmp_path / "secrets" / "instagram_session.json"
+        legacy.parent.mkdir()
+        legacy.write_text('{"uuids": {"uuid": "test-uuid"}}')
+        fake_client = MagicMock()
+        fake_client.load_settings.return_value = {"uuids": {"uuid": "test-uuid"}}
+
+        result = _load_session_with_fallback(
+            fake_client,
+            runtime_session_file=runtime,
+            legacy_session_file=legacy,
+        )
+
+        assert result == {"uuids": {"uuid": "test-uuid"}}
+        fake_client.dump_settings.assert_called_once_with(runtime)
 
 
 class TestSessionAuth:
@@ -185,8 +218,8 @@ class TestPasswordAuth:
         assert result is False
         fake_client.dump_settings.assert_not_called()
 
-    def test_password_login_succeeds_when_session_persist_fails(self, tmp_path) -> None:
-        """Should still return True when login succeeds but dump_settings fails."""
+    def test_password_login_fails_when_session_persist_fails(self, tmp_path) -> None:
+        """Should return False when login succeeds but dump_settings fails."""
         fake_client = MagicMock()
         session_file = tmp_path / "instagram_session.json"
         fake_client.login.return_value = True
@@ -199,7 +232,7 @@ class TestPasswordAuth:
             settings_file_path=session_file,
         )
 
-        assert result is True
+        assert result is False
         fake_client.login.assert_called_once_with("test_user", "test_pass")
         fake_client.dump_settings.assert_called_once_with(session_file)
 

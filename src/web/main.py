@@ -37,7 +37,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
     app.add_middleware(
         SessionMiddleware,
         secret_key=secret_key,
-        https_only=resolved_settings.is_production_env,
+        https_only=resolved_settings.is_session_cookie_secure,
         same_site="lax",
         max_age=60 * 60 * 24 * 14,
     )

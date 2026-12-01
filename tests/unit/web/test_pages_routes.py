@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 
 from src.application.get_top_videos_dashboard_use_case import GetTopVideosDashboardResult, GetTopVideosDashboardUseCase
 from src.config.settings import AppSettings
-from src.domain.models import Channel, Video
+from src.domain.models import Channel, Video, VideoScoreStatus
 from src.web.dependencies import get_top_videos_dashboard_use_case
 from src.web.main import create_app
 
@@ -21,6 +21,7 @@ def _build_dashboard_use_case_stub() -> GetTopVideosDashboardUseCase:
         channel=Channel(name="Channel A"),
         score=1,
         score_previous=2,
+        score_status=VideoScoreStatus.UP,
         views=1234,
         likes=98,
     )
@@ -35,7 +36,7 @@ def test_index_renders_page_with_video_list() -> None:
     app.dependency_overrides[get_top_videos_dashboard_use_case] = _build_dashboard_use_case_stub
 
     with TestClient(app) as client:
-        response = client.get("/")
+        response = client.get("/?daily=2020-01-02")
 
     app.dependency_overrides.clear()
 
@@ -49,6 +50,14 @@ def test_index_renders_page_with_video_list() -> None:
         'crossorigin="anonymous"></script>' in response.text
     )
     assert "htmx.org@2.0.10" not in response.text
+    assert 'aria-label="Previous period"' in response.text
+    assert 'aria-label="Next period"' in response.text
+    assert 'alt="Thumbnail for A Sample Song"' in response.text
+    assert 'width="1280"' in response.text
+    assert 'height="720"' in response.text
+    assert 'loading="lazy"' in response.text
+    assert 'decoding="async"' in response.text
+    assert '<span class="is-sr-only">Up</span>' in response.text
 
 
 def test_index_uses_globe_when_region_code_is_invalid() -> None:

@@ -40,11 +40,10 @@ async def main_async() -> bool:
     with FileExecutionLock(Path(settings.scheduler_lock_file), "weekly_publish") as execution_lock:
         if not execution_lock.acquired:
             return False
-        await _run_weekly_publish_job(settings)
-        return True
+        return await _run_weekly_publish_job(settings)
 
 
-async def _run_weekly_publish_job(settings: AppSettings) -> None:
+async def _run_weekly_publish_job(settings: AppSettings) -> bool:
     db_video_file, db_release_file, db_timeseries_file, metrics_db_path = _resolve_storage_paths(settings)
     metrics_repo = OperationalMetricsRepository(
         metrics_db_path,
@@ -75,6 +74,7 @@ async def _run_weekly_publish_job(settings: AppSettings) -> None:
             )
         )
         metrics_repo.record_metric_event(stage="upload", is_error=not result.success)
+        return result.success
     except Exception:
         metrics_repo.record_metric_event(stage="upload", is_error=True)
         raise

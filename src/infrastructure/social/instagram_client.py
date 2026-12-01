@@ -128,6 +128,16 @@ def _configure_challenge_handler(instagram_client_instance: Any) -> None:
     logger.debug("instagram_client.challenge_handler_configured")
 
 
+def _resolve_session_paths(settings_session_file: str) -> tuple[Path, Path | None]:
+    configured_path = Path(settings_session_file)
+    if settings_session_file not in {
+        "secrets/instagram_session.json",
+        "/app/secrets/instagram_session.json",
+    }:
+        return configured_path, None
+    return Path("run") / configured_path.name, configured_path
+
+
 def _load_session(instagram_client_instance: Any, settings_file_path: Path) -> Any:
     try:
         if not settings_file_path.exists():
@@ -141,6 +151,43 @@ def _load_session(instagram_client_instance: Any, settings_file_path: Path) -> A
     except Exception as exc:  # noqa: BLE001 - instagrapi may raise transport or schema errors
         logger.warning("instagram_client.session_load_failed", error=str(exc), session_file=str(settings_file_path))
         return None
+
+
+def _persist_session(instagram_client_instance: Any, settings_file_path: Path) -> bool:
+    try:
+        settings_file_path.parent.mkdir(parents=True, exist_ok=True)
+        instagram_client_instance.dump_settings(settings_file_path)
+        return True
+    except Exception as exc:  # noqa: BLE001 - persistence failures must invalidate authentication
+        logger.warning(
+            "instagram_client.session_persist_failed",
+            error=str(exc),
+            session_file=str(settings_file_path),
+        )
+        return False
+
+
+def _load_session_with_fallback(
+    instagram_client_instance: Any,
+    *,
+    runtime_session_file: Path,
+    legacy_session_file: Path | None,
+) -> Any:
+    session = _load_session(instagram_client_instance, runtime_session_file)
+    if session or legacy_session_file is None:
+        return session
+
+    legacy_session = _load_session(instagram_client_instance, legacy_session_file)
+    if not legacy_session:
+        return None
+    if not _persist_session(instagram_client_instance, runtime_session_file):
+        return None
+    logger.info(
+        "instagram_client.legacy_session_migrated",
+        legacy_session_file=str(legacy_session_file),
+        runtime_session_file=str(runtime_session_file),
+    )
+    return legacy_session
 
 
 def _try_auth_with_session(
@@ -201,14 +248,8 @@ def _reauth_with_password(
             instagram_client_instance.login(username, password, verification_code=verification_code)
         else:
             instagram_client_instance.login(username, password)
-        try:
-            instagram_client_instance.dump_settings(settings_file_path)
-        except Exception as exc:  # noqa: BLE001 - persisting refreshed session should not fail login flow
-            logger.warning(
-                "instagram_client.session_persist_failed",
-                error=str(exc),
-                session_file=str(settings_file_path),
-            )
+        if not _persist_session(instagram_client_instance, settings_file_path):
+            return False
         logger.info("instagram_client.password_reauth_succeeded", session_file=str(settings_file_path))
         return True
     except Exception as exc:  # noqa: BLE001 - reauth should degrade to False instead of crashing caller
@@ -237,14 +278,8 @@ def _try_auth_with_password(
         else:
             result = instagram_client_instance.login(username, password)
         if result:
-            try:
-                instagram_client_instance.dump_settings(settings_file_path)
-            except Exception as exc:  # noqa: BLE001 - persisting session is best-effort after successful login
-                logger.warning(
-                    "instagram_client.session_persist_failed",
-                    error=str(exc),
-                    session_file=str(settings_file_path),
-                )
+            if not _persist_session(instagram_client_instance, settings_file_path):
+                return False
             logger.info("instagram_client.password_login_succeeded", session_file=str(settings_file_path))
             return True
 
@@ -293,8 +328,8 @@ def _get_client_with_fresh_login() -> Any:
     username = settings.instagram_client_username
     password_secret = settings.instagram_client_password
     password = password_secret.get_secret_value() if password_secret else None
-    settings_session_file = settings.instagram_client_session_file or "instagram_session.json"
-    settings_file_path = Path(settings_session_file)
+    settings_session_file = settings.instagram_client_session_file or "run/instagram_session.json"
+    settings_file_path, legacy_settings_file_path = _resolve_session_paths(settings_session_file)
 
     instagrapi_client_lib, _, _, _, _, _, _, _ = _import_instagram_client_types()
     client = instagrapi_client_lib(
@@ -307,15 +342,14 @@ def _get_client_with_fresh_login() -> Any:
     _configure_delay_range(client)
     _configure_challenge_handler(client)
 
-    old_uuids = None
-    if settings_file_path.exists():
-        try:
-            old_session = client.load_settings(settings_file_path)
-            if old_session and "uuids" in old_session:
-                old_uuids = old_session["uuids"]
-                logger.debug("instagram_client.preserved_device_uuids", uuid_count=len(old_uuids))
-        except Exception as exc:  # noqa: BLE001 - legacy session shape may fail to load across SDK versions
-            logger.warning("instagram_client.load_old_session_failed", error=str(exc))
+    old_session = _load_session_with_fallback(
+        client,
+        runtime_session_file=settings_file_path,
+        legacy_session_file=legacy_settings_file_path,
+    )
+    old_uuids = old_session.get("uuids") if isinstance(old_session, dict) else None
+    if old_uuids:
+        logger.debug("instagram_client.preserved_device_uuids", uuid_count=len(old_uuids))
 
     if old_uuids:
         client.set_settings({})
@@ -329,10 +363,8 @@ def _get_client_with_fresh_login() -> Any:
     else:
         client.login(username, password)
 
-    try:
-        client.dump_settings(settings_file_path)
-    except Exception as exc:  # noqa: BLE001 - persisting fresh session is best-effort
-        logger.warning("instagram_client.session_persist_failed", error=str(exc))
+    if not _persist_session(client, settings_file_path):
+        raise InstagramLoginError(f"Couldn't persist Instagram session: {settings_file_path}")
     logger.info("instagram_client.fresh_login_succeeded")
     return client
 
@@ -347,15 +379,15 @@ def _get_instagram_client() -> Any:
         ssl_mode=ssl_mode,
         has_username=bool(settings.instagram_client_username),
         has_password=bool(settings.instagram_client_password),
-        session_file=settings.instagram_client_session_file or "instagram_session.json",
+        session_file=settings.instagram_client_session_file or "run/instagram_session.json",
     )
     _configure_optional_certifi_for_development(settings)
 
     username = settings.instagram_client_username
     password_secret = settings.instagram_client_password
     password = password_secret.get_secret_value() if password_secret else None
-    settings_session_file = settings.instagram_client_session_file or "instagram_session.json"
-    settings_file_path = Path(settings_session_file)
+    settings_session_file = settings.instagram_client_session_file or "run/instagram_session.json"
+    settings_file_path, legacy_settings_file_path = _resolve_session_paths(settings_session_file)
 
     instagrapi_client_lib, login_required_exception, _, _, _, _, _, _ = _import_instagram_client_types()
 
@@ -375,7 +407,11 @@ def _get_instagram_client() -> Any:
         session_file_exists=settings_file_path.exists(),
     )
 
-    session = _load_session(instagram_client_instance, settings_file_path)
+    session = _load_session_with_fallback(
+        instagram_client_instance,
+        runtime_session_file=settings_file_path,
+        legacy_session_file=legacy_settings_file_path,
+    )
     logger.info(
         "instagram_client.session_load_completed",
         session_exists=bool(session),

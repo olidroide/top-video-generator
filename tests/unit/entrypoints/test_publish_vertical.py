@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock, patch, sentinel
+from unittest.mock import AsyncMock, MagicMock, patch, sentinel
 
 import pytest
 
@@ -56,3 +56,16 @@ def test_main_parses_comma_separated_publishers() -> None:
         publish_vertical.main()
 
     main_async.assert_called_once_with(target_publishers=("instagram", "tiktok"))
+
+
+@pytest.mark.asyncio
+async def test_main_async_returns_job_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = AppSettings(yt_search_region_code="ES")
+    lock = MagicMock()
+    lock.__enter__.return_value.acquired = True
+    monkeypatch.setattr(publish_vertical, "get_app_settings", lambda: settings)
+    monkeypatch.setattr(publish_vertical, "FileExecutionLock", lambda *_args: lock)
+    run_job = AsyncMock(return_value=False)
+    monkeypatch.setattr(publish_vertical, "_run_vertical_publish_job", run_job)
+
+    assert await publish_vertical.main_async() is False

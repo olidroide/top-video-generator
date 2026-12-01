@@ -112,11 +112,10 @@ async def main_async(*, target_publishers: tuple[str, ...] | None = None) -> boo
     with FileExecutionLock(Path(settings.scheduler_lock_file), "vertical_publish") as execution_lock:
         if not execution_lock.acquired:
             return False
-        await _run_vertical_publish_job(settings, target_platforms=target_platforms)
-        return True
+        return await _run_vertical_publish_job(settings, target_platforms=target_platforms)
 
 
-async def _run_vertical_publish_job(settings: AppSettings, *, target_platforms: set[str] | None = None) -> None:
+async def _run_vertical_publish_job(settings: AppSettings, *, target_platforms: set[str] | None = None) -> bool:
     metrics_db_path = (
         settings.db_timeseries_file if settings.is_production_env else f"{settings.db_timeseries_file}.test"
     )
@@ -149,7 +148,7 @@ async def _run_vertical_publish_job(settings: AppSettings, *, target_platforms: 
         if not job_context.pending_publishers:
             logger.info("publish_vertical.no_pending_publishers", day=str(day))
             metrics_repo.record_metric_event(stage="processing", is_error=False)
-            return
+            return True
 
         # Publish pending vertical videos
         publishing_results = await job.publish_vertical_use_case.publish_pending_vertical_videos(
@@ -176,8 +175,9 @@ async def _run_vertical_publish_job(settings: AppSettings, *, target_platforms: 
                     error=result.error,
                 )
             metrics_repo.record_metric_event(stage="processing", is_error=True)
-            return
+            return False
         metrics_repo.record_metric_event(stage="processing", is_error=False)
+        return True
     except Exception:
         metrics_repo.record_metric_event(stage="processing", is_error=True)
         raise

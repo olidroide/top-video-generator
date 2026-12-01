@@ -74,3 +74,44 @@ def test_admin_session_cookie_is_hardened_in_production() -> None:
     assert "secure" in set_cookie
     assert "httponly" in set_cookie
     assert "samesite=lax" in set_cookie
+
+
+def test_admin_session_cookie_is_not_secure_in_development() -> None:
+    app = create_app(
+        AppSettings(
+            env="development",
+            yt_search_region_code="ES",
+            app_secret_key="test-session-secret-with-at-least-32-characters",
+        )
+    )
+
+    with TestClient(app) as client:
+        response = client.get("/admin/login")
+
+    set_cookie = response.headers.get("set-cookie", "").lower()
+    assert "secure" not in set_cookie
+    assert "httponly" in set_cookie
+    assert "samesite=lax" in set_cookie
+
+
+def test_production_rejects_insecure_override() -> None:
+    app = create_app(
+        AppSettings(
+            env="production",
+            yt_search_region_code="ES",
+            app_secret_key="test-session-secret-with-at-least-32-characters",
+            session_cookie_secure=False,
+        )
+    )
+    session_middleware = next(
+        middleware for middleware in app.user_middleware if "SessionMiddleware" in middleware.cls.__name__
+    )
+
+    with TestClient(app) as client:
+        response = client.get("/admin/login")
+
+    assert session_middleware.kwargs["https_only"] is True
+    set_cookie = response.headers.get("set-cookie", "").lower()
+    assert "secure" in set_cookie
+    assert "httponly" in set_cookie
+    assert "samesite=lax" in set_cookie

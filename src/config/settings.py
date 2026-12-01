@@ -33,6 +33,7 @@ class AppSettings(BaseSettings):
     )
 
     env: Environment = Environment.PRODUCTION
+    session_cookie_secure: bool | None = None
     days_between_top: int = 7
     app_secret_key: str | None = None
     admin_password: str | None = None
@@ -77,7 +78,7 @@ class AppSettings(BaseSettings):
 
     instagram_client_username: str | None = None
     instagram_client_password: SecretStr | None = None
-    instagram_client_session_file: str | None = None
+    instagram_client_session_file: str = "run/instagram_session.json"
     instagram_client_totp_seed: SecretStr | None = None
 
     db_timeseries_file: str = "db/db_timeseries.csv"
@@ -131,6 +132,12 @@ class AppSettings(BaseSettings):
     @property
     def is_production_env(self) -> bool:
         return self.env == Environment.PRODUCTION
+
+    @property
+    def is_session_cookie_secure(self) -> bool:
+        if self.is_production_env:
+            return True
+        return self.session_cookie_secure or False
 
     @property
     def is_instagram_configured(self) -> bool:
