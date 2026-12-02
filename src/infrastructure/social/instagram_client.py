@@ -11,6 +11,14 @@ from src.shared.logging import get_logger
 
 logger = get_logger(__name__)
 
+_TERMINAL_SESSION_MESSAGE = (
+    "Instagram session authentication is terminal. Update the configured Instagram credentials before retrying."
+)
+_LOGIN_HEADERS_MESSAGE = (
+    "Instagram password login is missing required password-login headers. "
+    "Retry the login, or update instagrapi if the problem persists."
+)
+
 
 class InstagramLoginError(RuntimeError):
     """Raised when the Instagram client cannot authenticate."""
@@ -190,6 +198,68 @@ def _load_session_with_fallback(
     return legacy_session
 
 
+def _is_terminal_session_error(exc: Exception) -> bool:
+    error = str(exc).lower()
+    logout_reason = str(getattr(exc, "logout_reason", "")).lower()
+    return (
+        "password_change" in error
+        or ("logout_reason" in error and "32" in error)
+        or "password_change" in logout_reason
+        or logout_reason.strip() == "32"
+    )
+
+
+def _is_missing_password_headers_error(exc: TypeError) -> bool:
+    error = str(exc).lower()
+    if any(
+        marker in error
+        for marker in (
+            "password encryption",
+            "password header",
+            "password-login header",
+            "key-id",
+            "key id",
+            "key_id",
+        )
+    ):
+        return True
+
+    traceback = exc.__traceback__
+    while traceback is not None:
+        if traceback.tb_frame.f_code.co_name == "password_publickeys":
+            return True
+        traceback = traceback.tb_next
+    return False
+
+
+def _login_with_password(
+    instagram_client_instance: Any,
+    *,
+    username: str | None,
+    password: str | None,
+    settings_file_path: Path,
+    settings: AppSettings | None = None,
+) -> None:
+    """Log in with a password, rejecting unsuccessful or unsavable sessions."""
+    verification_code = _get_totp_code(settings) if settings else None
+    try:
+        if verification_code:
+            result = instagram_client_instance.login(username, password, verification_code=verification_code)
+        else:
+            result = instagram_client_instance.login(username, password)
+    except Exception as exc:
+        if _is_terminal_session_error(exc):
+            raise InstagramLoginError(_TERMINAL_SESSION_MESSAGE) from exc
+        if isinstance(exc, TypeError) and _is_missing_password_headers_error(exc):
+            raise InstagramLoginError(_LOGIN_HEADERS_MESSAGE) from exc
+        raise InstagramLoginError("Instagram password authentication failed") from exc
+
+    if not result:
+        raise InstagramLoginError("Instagram password authentication was unsuccessful")
+    if not _persist_session(instagram_client_instance, settings_file_path):
+        raise InstagramLoginError(f"Couldn't persist Instagram session: {settings_file_path}")
+
+
 def _try_auth_with_session(
     instagram_client_instance: Any,
     *,
@@ -219,6 +289,8 @@ def _try_auth_with_session(
         return True
     except login_required_exception as exc:
         # Session expired, need to re-authenticate
+        if _is_terminal_session_error(exc):
+            raise InstagramLoginError(_TERMINAL_SESSION_MESSAGE) from exc
         logger.info("instagram_client.session_expired_reauth_required", reason=str(exc))
         return _reauth_with_password(
             instagram_client_instance,
@@ -227,7 +299,9 @@ def _try_auth_with_session(
             settings_file_path=settings_file_path,
             settings=settings,
         )
-    except Exception as exc:  # noqa: BLE001 - session probe failures are non-fatal for auth fallback
+    except Exception as exc:
+        if _is_terminal_session_error(exc):
+            raise InstagramLoginError(_TERMINAL_SESSION_MESSAGE) from exc
         logger.warning("instagram_client.session_auth_failed", error=str(exc))
         return False
 
@@ -241,20 +315,16 @@ def _reauth_with_password(
     settings: AppSettings | None = None,
 ) -> bool:
     """Re-authenticate with password after session expires."""
-    try:
-        logger.info("instagram_client.password_reauth_started")
-        verification_code = _get_totp_code(settings) if settings else None
-        if verification_code:
-            instagram_client_instance.login(username, password, verification_code=verification_code)
-        else:
-            instagram_client_instance.login(username, password)
-        if not _persist_session(instagram_client_instance, settings_file_path):
-            return False
-        logger.info("instagram_client.password_reauth_succeeded", session_file=str(settings_file_path))
-        return True
-    except Exception as exc:  # noqa: BLE001 - reauth should degrade to False instead of crashing caller
-        logger.warning("instagram_client.password_reauth_failed", error=str(exc))
-        return False
+    logger.info("instagram_client.password_reauth_started")
+    _login_with_password(
+        instagram_client_instance,
+        username=username,
+        password=password,
+        settings_file_path=settings_file_path,
+        settings=settings,
+    )
+    logger.info("instagram_client.password_reauth_succeeded", session_file=str(settings_file_path))
+    return True
 
 
 def _try_auth_with_password(
@@ -272,29 +342,23 @@ def _try_auth_with_password(
             username=username,
             reason="session_unavailable_or_failed",
         )
-        verification_code = _get_totp_code(settings) if settings else None
-        if verification_code:
-            result = instagram_client_instance.login(username, password, verification_code=verification_code)
-        else:
-            result = instagram_client_instance.login(username, password)
-        if result:
-            if not _persist_session(instagram_client_instance, settings_file_path):
-                return False
-            logger.info("instagram_client.password_login_succeeded", session_file=str(settings_file_path))
-            return True
-
-        logger.warning("instagram_client.password_login_returned_false")
-        return False
-    except Exception as exc:  # noqa: BLE001 - SDK login may fail with heterogeneous exception types
-        # Log the full exception type for diagnostics
-        exc_type = type(exc).__name__
+        _login_with_password(
+            instagram_client_instance,
+            username=username,
+            password=password,
+            settings_file_path=settings_file_path,
+            settings=settings,
+        )
+        logger.info("instagram_client.password_login_succeeded", session_file=str(settings_file_path))
+        return True
+    except InstagramLoginError as exc:
         logger.warning(
             "instagram_client.password_login_failed",
             error=str(exc),
-            error_type=exc_type,
+            error_type=type(exc).__name__,
             session_file=str(settings_file_path),
         )
-        return False
+        raise
 
 
 def _get_totp_code(settings: AppSettings) -> str | None:
@@ -357,14 +421,13 @@ def _get_client_with_fresh_login() -> Any:
 
     logger.info("instagram_client.fresh_login_started", ssl_mode=ssl_mode, preserved_uuids=bool(old_uuids))
 
-    verification_code = _get_totp_code(settings)
-    if verification_code:
-        client.login(username, password, verification_code=verification_code)
-    else:
-        client.login(username, password)
-
-    if not _persist_session(client, settings_file_path):
-        raise InstagramLoginError(f"Couldn't persist Instagram session: {settings_file_path}")
+    _login_with_password(
+        client,
+        username=username,
+        password=password,
+        settings_file_path=settings_file_path,
+        settings=settings,
+    )
     logger.info("instagram_client.fresh_login_succeeded")
     return client
 
@@ -483,6 +546,8 @@ class InstagramClient:
             await asyncio.to_thread(_get_instagram_client)
             logger.info("instagram_client.connection_verified")
             return True
+        except InstagramLoginError:
+            raise
         except Exception as exc:
             logger.exception("instagram_client.connection_failed", error=str(exc))
             return False
@@ -493,6 +558,8 @@ class InstagramClient:
 
             media = await self._upload_with_clip_configure_hardening(video_path, caption)
             return self._extract_media_id(media)
+        except InstagramLoginError:
+            raise
         except Exception as exc:
             error_type = self._classify_error(exc)
             logger.warning("instagram_client.upload_error_classified", error_type=error_type, error=str(exc))
@@ -584,24 +651,30 @@ class InstagramClient:
         try:
             media = await asyncio.to_thread(self._upload_with_fresh_login, video_path, caption)
             return self._extract_media_id(media)
-        except Exception as retry_exc:
+        except InstagramLoginError:
+            raise
+        except TypeError as retry_exc:
             error_type = type(retry_exc).__name__
-            missing_encryption_header = (
-                isinstance(retry_exc, TypeError) and "None" in str(retry_exc) and "password" in str(retry_exc).lower()
-            )
-            if missing_encryption_header:
+            if _is_missing_password_headers_error(retry_exc):
                 logger.exception(
                     "instagram_client.upload_retry_failed_missing_encryption_header",
                     error_type=error_type,
                     response_hint="Instagram did not return a usable password encryption key header",
                     retry_url="Instagram password-encryption login",
                 )
-            else:
-                logger.exception(
-                    "instagram_client.upload_retry_failed",
-                    error=str(retry_exc),
-                    error_type=error_type,
-                )
+                raise InstagramLoginError(_LOGIN_HEADERS_MESSAGE) from retry_exc
+            logger.exception(
+                "instagram_client.upload_retry_failed",
+                error=str(retry_exc),
+                error_type=error_type,
+            )
+            raise InstagramLoginError("Instagram password authentication failed") from retry_exc
+        except Exception as retry_exc:
+            logger.exception(
+                "instagram_client.upload_retry_failed",
+                error=str(retry_exc),
+                error_type=type(retry_exc).__name__,
+            )
             return None
 
     async def _retry_upload_with_backoff(self, video_path: str, caption: str) -> str | None:
@@ -611,6 +684,8 @@ class InstagramClient:
         try:
             media = await asyncio.to_thread(self._upload_with_fresh_login, video_path, caption)
             return self._extract_media_id(media)
+        except InstagramLoginError:
+            raise
         except Exception as retry_exc:
             logger.exception("instagram_client.upload_backoff_retry_failed", error=str(retry_exc))
             return None

@@ -3,10 +3,14 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from src.config.settings import AppSettings, Environment
 from src.infrastructure.social.instagram_client import (
+    InstagramLoginError,
     _load_session,
     _load_session_with_fallback,
+    _login_with_password,
     _resolve_session_paths,
     _try_auth_with_password,
     _try_auth_with_session,
@@ -165,6 +169,70 @@ class TestSessionAuth:
         fake_client.login.assert_called_once_with("test_user", "test_pass")
         fake_client.dump_settings.assert_called_once_with(session_file)
 
+    def test_failed_reauth_is_not_followed_by_second_login(self, tmp_path) -> None:
+        fake_client = MagicMock()
+        fake_settings = MagicMock(spec=AppSettings, env=Environment.PRODUCTION)
+        session_file = tmp_path / "instagram_session.json"
+
+        class FakeLoginRequiredError(Exception):
+            pass
+
+        fake_client.get_timeline_feed.side_effect = FakeLoginRequiredError("Session invalid")
+        fake_client.login.return_value = None
+
+        with pytest.raises(InstagramLoginError):
+            _try_auth_with_session(
+                fake_client,
+                session={"uuids": {"uuid": "test-uuid"}},
+                settings=fake_settings,
+                settings_file_path=session_file,
+                username="test_user",
+                password="test_pass",
+                login_required_exception=FakeLoginRequiredError,
+            )
+
+        fake_client.login.assert_called_once_with("test_user", "test_pass")
+
+    @pytest.mark.parametrize("reason", ["password_change", "logout_reason: 32"])
+    def test_terminal_session_error_fails_before_password_login(self, tmp_path, reason: str) -> None:
+        fake_client = MagicMock()
+        fake_settings = MagicMock(spec=AppSettings, env=Environment.PRODUCTION)
+        fake_client.get_timeline_feed.side_effect = RuntimeError(reason)
+
+        with pytest.raises(InstagramLoginError):
+            _try_auth_with_session(
+                fake_client,
+                session={"uuids": {"uuid": "test-uuid"}},
+                settings=fake_settings,
+                settings_file_path=tmp_path / "instagram_session.json",
+                username="test_user",
+                password="test_pass",
+                login_required_exception=RuntimeError,
+            )
+
+        fake_client.login.assert_not_called()
+
+    @pytest.mark.parametrize("logout_reason", [32, "password_change"])
+    def test_terminal_session_error_checks_logout_reason_attribute(self, tmp_path, logout_reason) -> None:
+        fake_client = MagicMock()
+        fake_settings = MagicMock(spec=AppSettings, env=Environment.PRODUCTION)
+        exc = RuntimeError("session invalid")
+        exc.logout_reason = logout_reason  # type: ignore[attr-defined]
+        fake_client.get_timeline_feed.side_effect = exc
+
+        with pytest.raises(InstagramLoginError, match="Update the configured Instagram credentials"):
+            _try_auth_with_session(
+                fake_client,
+                session={"uuids": {"uuid": "test-uuid"}},
+                settings=fake_settings,
+                settings_file_path=tmp_path / "instagram_session.json",
+                username="test_user",
+                password="test_pass",
+                login_required_exception=RuntimeError,
+            )
+
+        fake_client.login.assert_not_called()
+
 
 class TestPasswordAuth:
     """Tests for _try_auth_with_password() function."""
@@ -186,55 +254,129 @@ class TestPasswordAuth:
         fake_client.login.assert_called_once_with("test_user", "test_pass")
         fake_client.dump_settings.assert_called_once_with(session_file)
 
-    def test_password_login_failure_returns_false(self, tmp_path) -> None:
-        """Should return False when login fails."""
+    def test_password_login_failure_propagates(self, tmp_path) -> None:
         fake_client = MagicMock()
         session_file = tmp_path / "instagram_session.json"
         fake_client.login.side_effect = RuntimeError("Login failed")
 
-        result = _try_auth_with_password(
-            fake_client,
-            username="test_user",
-            password="test_pass",
-            settings_file_path=session_file,
-        )
+        with pytest.raises(InstagramLoginError, match="password authentication failed"):
+            _try_auth_with_password(
+                fake_client,
+                username="test_user",
+                password="test_pass",
+                settings_file_path=session_file,
+            )
 
-        assert result is False
         fake_client.dump_settings.assert_not_called()
 
-    def test_password_login_returns_false_value(self, tmp_path) -> None:
-        """Should return False if login returns falsey value."""
+    def test_password_login_false_value_propagates(self, tmp_path) -> None:
         fake_client = MagicMock()
         session_file = tmp_path / "instagram_session.json"
         fake_client.login.return_value = None
 
-        result = _try_auth_with_password(
-            fake_client,
-            username="test_user",
-            password="test_pass",
-            settings_file_path=session_file,
-        )
+        with pytest.raises(InstagramLoginError, match="unsuccessful"):
+            _try_auth_with_password(
+                fake_client,
+                username="test_user",
+                password="test_pass",
+                settings_file_path=session_file,
+            )
 
-        assert result is False
         fake_client.dump_settings.assert_not_called()
 
     def test_password_login_fails_when_session_persist_fails(self, tmp_path) -> None:
-        """Should return False when login succeeds but dump_settings fails."""
         fake_client = MagicMock()
         session_file = tmp_path / "instagram_session.json"
         fake_client.login.return_value = True
         fake_client.dump_settings.side_effect = PermissionError("Read-only file system")
 
-        result = _try_auth_with_password(
-            fake_client,
-            username="test_user",
-            password="test_pass",
-            settings_file_path=session_file,
-        )
+        with pytest.raises(InstagramLoginError, match="Couldn't persist"):
+            _try_auth_with_password(
+                fake_client,
+                username="test_user",
+                password="test_pass",
+                settings_file_path=session_file,
+            )
 
-        assert result is False
         fake_client.login.assert_called_once_with("test_user", "test_pass")
         fake_client.dump_settings.assert_called_once_with(session_file)
+
+    def test_password_login_type_error_is_sanitized(self, tmp_path) -> None:
+        fake_client = MagicMock()
+        fake_client.login.side_effect = TypeError("password encryption header None")
+
+        with pytest.raises(
+            InstagramLoginError,
+            match=r"missing required password-login headers.*Retry.*update instagrapi",
+        ) as exc_info:
+            _login_with_password(
+                fake_client,
+                username="test_user",
+                password="test_pass",
+                settings_file_path=tmp_path / "instagram_session.json",
+            )
+
+        assert isinstance(exc_info.value.__cause__, TypeError)
+        assert "password encryption header None" not in str(exc_info.value)
+        fake_client.login.assert_called_once_with("test_user", "test_pass")
+
+    def test_password_login_unrelated_type_error_remains_generic(self, tmp_path) -> None:
+        fake_client = MagicMock()
+        fake_client.login.side_effect = TypeError("login() got an unexpected positional argument")
+
+        with pytest.raises(InstagramLoginError, match=r"^Instagram password authentication failed$") as exc_info:
+            _login_with_password(
+                fake_client,
+                username="test_user",
+                password="test_pass",
+                settings_file_path=tmp_path / "instagram_session.json",
+            )
+
+        assert isinstance(exc_info.value.__cause__, TypeError)
+
+    def test_password_login_unrelated_header_type_error_remains_generic(self, tmp_path) -> None:
+        fake_client = MagicMock()
+        fake_client.login.side_effect = TypeError("unexpected CSV header value")
+
+        with pytest.raises(InstagramLoginError, match=r"^Instagram password authentication failed$"):
+            _login_with_password(
+                fake_client,
+                username="test_user",
+                password="test_pass",
+                settings_file_path=tmp_path / "instagram_session.json",
+            )
+
+    @pytest.mark.parametrize("reason", ["password_change", "logout_reason: 32"])
+    def test_password_login_terminal_error_uses_terminal_message(self, tmp_path, reason: str) -> None:
+        fake_client = MagicMock()
+        fake_client.login.side_effect = RuntimeError(reason)
+
+        with pytest.raises(InstagramLoginError, match="Update the configured Instagram credentials"):
+            _login_with_password(
+                fake_client,
+                username="test_user",
+                password="test_pass",
+                settings_file_path=tmp_path / "instagram_session.json",
+            )
+
+    def test_password_login_type_error_from_public_keys_is_actionable(self, tmp_path) -> None:
+        fake_client = MagicMock()
+
+        def password_publickeys(*_args: object) -> None:
+            raise TypeError("int() argument must be a string, a bytes-like object or a real number, not 'NoneType'")
+
+        fake_client.login.side_effect = password_publickeys
+
+        with pytest.raises(
+            InstagramLoginError,
+            match=r"missing required password-login headers.*Retry.*update instagrapi",
+        ):
+            _login_with_password(
+                fake_client,
+                username="test_user",
+                password="test_pass",
+                settings_file_path=tmp_path / "instagram_session.json",
+            )
 
 
 class TestSessionPersistenceFlow:

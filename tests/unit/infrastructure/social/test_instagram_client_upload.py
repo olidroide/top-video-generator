@@ -5,7 +5,33 @@ from types import SimpleNamespace
 import pytest
 
 from src.infrastructure.social import instagram_client as instagram_client_module
-from src.infrastructure.social.instagram_client import InstagramClient
+from src.infrastructure.social.instagram_client import InstagramClient, InstagramLoginError
+
+
+@pytest.mark.asyncio
+async def test_check_connection_propagates_login_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = InstagramClient()
+
+    def _raise_login_error() -> None:
+        raise InstagramLoginError("login failed")
+
+    monkeypatch.setattr(instagram_client_module, "_get_instagram_client", _raise_login_error)
+
+    with pytest.raises(InstagramLoginError, match="login failed"):
+        await client.check_connection()
+
+
+@pytest.mark.asyncio
+async def test_upload_video_propagates_login_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = InstagramClient()
+
+    async def _raise_login_error(_video_path: str, _caption: str) -> None:
+        raise InstagramLoginError("login failed")
+
+    monkeypatch.setattr(client, "_upload_with_clip_configure_hardening", _raise_login_error)
+
+    with pytest.raises(InstagramLoginError, match="login failed"):
+        await client.upload_video("video.mp4", "caption")
 
 
 @pytest.mark.asyncio
@@ -101,9 +127,50 @@ async def test_fresh_login_retry_handles_missing_encryption_header(
     monkeypatch.setattr(client, "_upload_with_fresh_login", _raise_missing_header)
     monkeypatch.setattr(instagram_client_module.asyncio, "to_thread", _fake_to_thread)
 
-    media_id = await client._retry_upload_with_fresh_login(
-        "videos/20261118_vertical_format.mp4",
-        "caption",
-    )
+    with pytest.raises(
+        InstagramLoginError,
+        match=r"missing required password-login headers.*Retry.*update instagrapi",
+    ) as exc_info:
+        await client._retry_upload_with_fresh_login(
+            "videos/20261118_vertical_format.mp4",
+            "caption",
+        )
 
-    assert media_id is None
+    assert isinstance(exc_info.value.__cause__, TypeError)
+    assert "int() cannot convert None" not in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_fresh_login_retry_unrelated_type_error_remains_generic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = InstagramClient()
+
+    def _raise_type_error(*_args: object, **_kwargs: object) -> None:
+        raise TypeError("login() got an unexpected positional argument")
+
+    async def _fake_to_thread(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    monkeypatch.setattr(client, "_upload_with_fresh_login", _raise_type_error)
+    monkeypatch.setattr(instagram_client_module.asyncio, "to_thread", _fake_to_thread)
+
+    with pytest.raises(InstagramLoginError, match=r"^Instagram password authentication failed$"):
+        await client._retry_upload_with_fresh_login("video.mp4", "caption")
+
+
+@pytest.mark.asyncio
+async def test_fresh_login_retry_propagates_login_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = InstagramClient()
+
+    def _raise_login_error(*_args: object, **_kwargs: object) -> None:
+        raise InstagramLoginError("fresh login failed")
+
+    async def _fake_to_thread(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    monkeypatch.setattr(client, "_upload_with_fresh_login", _raise_login_error)
+    monkeypatch.setattr(instagram_client_module.asyncio, "to_thread", _fake_to_thread)
+
+    with pytest.raises(InstagramLoginError, match="fresh login failed"):
+        await client._retry_upload_with_fresh_login("video.mp4", "caption")
